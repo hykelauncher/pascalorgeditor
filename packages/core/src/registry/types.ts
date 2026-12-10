@@ -1,6 +1,9 @@
 import type { ComponentType } from 'react'
 import type { AnimationClip, BufferGeometry, Object3D, Ray } from 'three'
 import type { ZodObject, z } from 'zod'
+import type { JsonValue, PlainGeometryInput, PlainGeometryResult } from '../geometry/types'
+import type { MessageDescriptor } from '../i18n'
+import type { Frame } from '../procedural-items/spatial'
 import type { CutIntent } from '../schema/cut'
 import type { MaterialSchema, MaterialTarget } from '../schema/material'
 import type { AssetInput, ItemNode } from '../schema/nodes/item'
@@ -24,6 +27,8 @@ import type { CloneNodesIntoOptions, Subtree } from './subtree'
 // entire level) from registry dispatchers into pure builders.
 
 export type GeometryContext = {
+  /** Hosted dependents, independent of containment children. */
+  hosted?: (hostId: AnyNodeId) => readonly AnyNode[]
   /** Look up any node by ID. Returns undefined if the node doesn't exist. */
   resolve: <N = AnyNode>(id: AnyNodeId) => N | undefined
   /** Resolved children of this node (filters out unresolvable IDs). */
@@ -80,8 +85,8 @@ export type GeometryContext = {
   materials?: Record<SceneMaterialId, SceneMaterial>
   /** Opaque host/plugin context. Core never interprets extension values. */
   extensions?: Readonly<Record<string, unknown>>
-  /** Read-only scene snapshot for pure floor-plan builders that need to
-   *  inspect cross-kind spatial relationships such as connected ports. */
+  /** Read-only scene snapshot for pure floor-plan and export builders that need to
+   *  inspect cross-kind spatial relationships such as connected ports or terrain. */
   sceneNodes?: Readonly<Record<AnyNodeId, AnyNode>>
   /**
    * Optional view state — only populated for `def.floorplan` builders. The
@@ -93,6 +98,8 @@ export type GeometryContext = {
    */
   viewState?: {
     selected: boolean
+    /** The selected sub-target address (the viewer's `selectedSubId`) while this node is selected. */
+    selectedSubId?: string | null
     unit: 'metric' | 'imperial'
     /** Marquee or programmatic highlight — shows selected chrome without keyboard focus. */
     highlighted: boolean
@@ -415,17 +422,19 @@ export type ToolOptionChoice = {
   /** Value token, e.g. 'draw'. */
   value: string
   /** Button label. Sentence case. */
-  label: string
+  label: string | MessageDescriptor
   /** Helper line shown under the row while this choice is active. */
-  description?: string
+  description?: string | MessageDescriptor
 }
 
 export type ToolOption = {
   /** Stable row id within the kind, e.g. 'footprintSource'. */
   id: string
   /** Row label. Sentence case, e.g. 'Create from'. */
-  label: string
+  label: string | MessageDescriptor
   choices: readonly ToolOptionChoice[]
+  /** Optional exact numeric entry instead of choice buttons. */
+  input?: { min?: number; max?: number; step?: number; unit?: string }
   /** Subscribe to live value changes (Zustand-store-like); returns unsubscribe. */
   subscribe: (onChange: () => void) => () => void
   /** Current value token. */
@@ -531,6 +540,8 @@ export type FloorplanGeometry =
       children: FloorplanGeometry[]
       /** Optional transform applied to all children. Rotation in radians. */
       transform?: { translate?: FloorplanPoint; rotate?: number }
+      /** A sub-target address (`nodeId#placementId[/partId]`): a click inside selects it. */
+      subId?: string
       /** Opaque renderer/plugin metadata. Core never interprets these values. */
       metadata?: Readonly<Record<string, unknown>>
     }
@@ -656,6 +667,16 @@ export type FloorplanGeometry =
        */
       affordance?: string
       payload?: unknown
+      /** The arrow this many times its usual size (a big outline's side push); 1 by default. */
+      scale?: number
+      /**
+       * `pull`: a wall end's "pull to continue" grip — a screen-sized arrow a
+       * few pixels past `point` (the wall end) along `angle`, in its own colour,
+       * so it reads apart from the end's move grip.
+       */
+      variant?: 'pull'
+      /** Tooltip shown while the pointer rests on the arrow. */
+      title?: string
     }
   /**
    * Curved two-headed rotation arrow — the 2D counterpart of the 3D
@@ -685,6 +706,8 @@ export type FloorplanGeometry =
        * already compute the pivot to place the handle should pass it through.
        */
       pivot?: FloorplanPoint
+      /** Size against the default icon (1), for a node far larger than the handle, like a roof. */
+      scale?: number
     }
   /**
    * Centered length / distance label. Renders as a small rounded
@@ -968,13 +991,13 @@ export type FloorplanMoveTarget<N> = (args: {
 
 /**
  * A plugin-contributed section for the floating node inspector card.
- * When a node whose `type` is in `kinds` is selected, the inspector header
- * shows the extension's `icon` as a button. Clicking it swaps the card
- * body to ONLY this extension's `component` (inside a section titled
- * `title`) — extension mode and the kind's own controls are EITHER/OR,
- * never appended together. Clicking the (highlighted) icon again, or the
- * chevron, returns to the regular controls. The mobile sheet has no
- * header icons, so it appends the section after the kind's controls
+ * When a node whose `type` is in `kinds` is selected, the node's action
+ * menu shows the extension's `icon` as a button, `title` as its tooltip.
+ * Clicking it opens the inspector card on ONLY this extension's `component`
+ * (inside a section titled `title`) — extension mode and the kind's own
+ * controls are EITHER/OR, never appended together. The card's chevron
+ * returns to the regular controls. The mobile sheet has no action-menu
+ * buttons for it, so it appends the section after the kind's controls
  * instead.
  *
  * `component` is lazy-loaded on first expand and receives the selected
@@ -995,9 +1018,9 @@ export type InspectorExtension = {
   pluginId: string
   /** Node kinds whose inspector card grows this section. */
   kinds: string[]
-  /** Header-button icon (16px box). */
+  /** The icon of its action-menu button (16px box). */
   icon: IconRef
-  /** Section title, e.g. `Engineering`. */
+  /** Section title and its action-menu tooltip, e.g. `Engineering`. */
   title: string
   /** Lazy section body; receives `{ node }` (the selected node). */
   component: LazyComponent
@@ -1014,6 +1037,20 @@ export type Plugin = {
 }
 
 // ─── NodeDefinition ──────────────────────────────────────────────────
+
+/**
+ * What `NodeDefinition.frame` reads, with the node it is called with. Both come from one view of
+ * the scene: the record given to `worldPose` with every parent link that exists only in a
+ * `children` array written into the child's `parentId`. When no link is missing (a loaded scene),
+ * that view is the given record itself, the same object. `nodeLevelFrame` passes the record as
+ * given. See wiki/architecture/frames.md.
+ */
+export type FrameContext = {
+  /** The scene being read, as above. Never a store. */
+  nodes: Readonly<Record<string, AnyNode>>
+  /** The node's parent in `nodes` (`nodes[node.parentId]`), or null at the root. */
+  parent: AnyNode | null
+}
 
 export type AnyNodeDefinition = NodeDefinition<ZodObject<any>>
 
@@ -1056,10 +1093,88 @@ export type ExportAnimationContext<N = AnyNode> = {
   object: Object3D
 }
 
+export type IntentTopPlacement<N = AnyNode> = {
+  position: (node: N, sceneApi: SceneApi) => readonly [number, number, number]
+  rotationY?: (node: N, sceneApi: SceneApi) => number
+  rotation?: (node: N, sceneApi: SceneApi) => readonly [number, number, number]
+}
+
+export type IntentTopReset<N = AnyNode> = {
+  label: MessageDescriptor
+  patch: Partial<N>
+}
+
+export type IntentTopConfig<N = AnyNode> = {
+  /** Base elevation of the node in level-local metres (defaults to `node.position[1] ?? 0`). */
+  baseElevation?: (node: N, nodes: Readonly<Record<string, AnyNode | undefined>>) => number
+  /** Effective height of the node in metres (defaults to `axis: 'y'` param or `node.height`). */
+  currentHeight?: (node: N, nodes: Readonly<Record<string, AnyNode | undefined>>) => number
+  /** Physical min/max height for inspector edits (defaults to param/field bounds or 0.1..1000 m). */
+  heightRange?: (
+    node: N,
+    nodes: Readonly<Record<string, AnyNode | undefined>>,
+  ) => { min: number; max: number }
+  /** Optional min/max height for the 3D top-handle drag when narrower than inspector limits. */
+  handleHeightRange?: (
+    node: N,
+    nodes: Readonly<Record<string, AnyNode | undefined>>,
+  ) => { min: number; max: number }
+  /** Patch writing an authored height (defaults to `axis: 'y'` param or `{ height }`). */
+  patchHeight?: (
+    node: N,
+    height: number,
+    nodes: Readonly<Record<string, AnyNode | undefined>>,
+  ) => Partial<AnyNode>
+  /** Plan-space anchor and tangent for the 3D vertical datum guide (defaults to `position` XZ + `[1, 0]`). */
+  planAnchor?: (
+    node: N,
+    nodes: Readonly<Record<string, AnyNode | undefined>>,
+  ) => { center: readonly [number, number]; direction: readonly [number, number] }
+  /** Node-local placement for the synthesized 3D top handle (defaults to `[0, height + 0.15, 0]`). */
+  handlePlacement?: IntentTopPlacement<N>
+  /** Optional dimension-pill label for the synthesized top handle (e.g. `'height'`). */
+  measureLabel?: string
+  /** Whether the synthesized top handle snaps to grid when not snapped to a datum (defaults to false). */
+  gridSnap?: boolean
+  /**
+   * Optional inspector reset action for a value differing from the kind's default
+   * (e.g. wall's "Follows level"). Shown inline when unbound or in the bound datum menu.
+   */
+  resetToDefault?: (
+    node: N,
+    nodes: Readonly<Record<string, AnyNode | undefined>>,
+  ) => IntentTopReset<N> | null
+  /**
+   * Optional predicate controlling whether the generated inspector height row appears in the
+   * node's inspector panel (defaults to `true`).
+   */
+  showInspectorRow?: (node: N) => boolean
+  /**
+   * Optional section id (`PanelSection`'s `sectionId`) where a custom panel hosts the generated
+   * height row automatically without mounting it manually.
+   */
+  inspectorSection?: string
+  /** Key of the height field in `parametrics` (defaults to the `axis: 'y'` param or `'height'`). */
+  heightFieldKey?: string
+}
+
+export type IntentConfig<N = AnyNode> = {
+  top?: true | IntentTopConfig<N>
+  base?: true
+  plan?: true
+}
+
 export type NodeDefinition<S extends ZodObject<any>> = {
   kind: string
   schemaVersion: number
   schema: S
+  /** One shared schema for class-named views of this definition. */
+  classKinds?: { kinds: readonly string[]; schema: ZodObject<any> }
+  /**
+   * Intent bindings this kind participates in. Drives binding-aware snapping,
+   * top handle generation, and inspector binding chips/menus without per-kind UI.
+   */
+  intent?: IntentConfig<z.infer<S>>
   category: NodeCategory
   /** Opaque host/plugin contributions. Core stores but never interprets them. */
   extensions?: Readonly<Record<string, unknown>>
@@ -1190,6 +1305,24 @@ export type NodeDefinition<S extends ZodObject<any>> = {
    * work (animations, named-mesh material poking).
    */
   geometry?: (node: z.infer<S>, ctx: GeometryContext) => Object3D
+  /** Optional plain-buffer worker implementing the document geometry request protocol. */
+  geometryWorker?: () => import('../document/worker').DocumentWorkerPort
+  /** Static asset adapter. Null leaves animated or unsupported assets on the renderer island. */
+  compiledAsset?: {
+    eligible: (node: z.infer<S>) => boolean
+    load: (
+      node: z.infer<S>,
+      ctx: GeometryContext,
+    ) => Promise<{ root: Object3D; release: () => void } | null>
+  }
+  /** Engine-owned rendering: pure buffer builder and a host-side dependency resolver. */
+  compiledGeometry?: {
+    /** Builds closed slices from PlainGeometryInput.band in result coordinates. */
+    supportsBand?: boolean
+    createWorker?: () => import('../document/worker').DocumentWorkerPort
+    build: (input: PlainGeometryInput<z.infer<S>>) => PlainGeometryResult
+    dependencies: (node: z.infer<S>, ctx: GeometryContext) => JsonValue
+  }
   /**
    * Optional GLB export animation hook for kind-owned moving parts. The
    * exporter calls this against the cloned export subtree after material/mesh
@@ -1244,7 +1377,10 @@ export type NodeDefinition<S extends ZodObject<any>> = {
    * is the live-merged scene snapshot; `siblings` is every node of this kind
    * in the level, also live-merged.
    */
+  /** Additional annotation roles whose level-wide inputs must invalidate plan entries. */
+  floorplanLevelDataAnnotations?: readonly import('../lib/floorplan/context').FloorplanAnnotationRole[]
   computeFloorplanLevelData?: (args: {
+    levelId?: string
     siblings: ReadonlyArray<z.infer<S>>
     nodes: Record<string, AnyNode>
   }) => unknown
@@ -1282,6 +1418,12 @@ export type NodeDefinition<S extends ZodObject<any>> = {
     node: z.infer<S>,
     ctx: { nodes: Readonly<Record<string, AnyNode>>; live?: LiveTransformLike },
   ) => PlacementNotice | null
+  /**
+   * The node's frame in its parent's frame, or null when the node has no pose of its own. Pure.
+   * `worldPose` composes it on the parent's pose. A kind without one gets core's frame for it when
+   * it is one of core's kinds, else `storedPlacementFrame`. See wiki/architecture/frames.md.
+   */
+  frame?: (node: z.infer<S>, ctx: FrameContext) => Frame | null
   /** Stable semantic geometry that associative measurement anchors may reference. */
   measurement?: MeasurementContribution<z.infer<S>>
   /**
@@ -1299,6 +1441,18 @@ export type NodeDefinition<S extends ZodObject<any>> = {
    * into the active building's plan coordinates below level architecture.
    */
   floorplanScope?: FloorplanScope
+  /**
+   * Opt site-scoped floor-plan geometry into automatic site-plan document
+   * contributions. Defaults to off; omit when a plugin registers its own
+   * site-plan contributor so the same geometry is not contributed twice.
+   */
+  readonly sitePlan?: boolean
+  /**
+   * Levels other than its own whose plans also draw this node: a stair that
+   * climbs to an upper floor shows on that floor's plan too. The plan builds
+   * it with `ctx.parent` set to the drawn level.
+   */
+  floorplanLinkedLevelIds?: (node: z.infer<S>) => readonly AnyNodeId[]
   /**
    * 2D drag affordances keyed by the string identifier emitted on
    * `endpoint-handle` (and similar interactive floor-plan primitives) via
@@ -1597,8 +1751,20 @@ export type Presentation = {
   label: string
   /** Optional longer tooltip / help text. */
   description?: string
+  /**
+   * Per-node names for a kind that spans several building classes (the general element).
+   * `of` returns the class of a node, or of the part `subId` addresses; `labels` names every
+   * class in sentence-case English, so the editor extracts and translates them like `label`
+   * and titles, actions and hints say "Move column" rather than "Move element".
+   */
+  classes?: {
+    labels: Readonly<Record<string, string>>
+    of: (node: AnyNode, subId: string | null, get: (id: AnyNodeId) => AnyNode | undefined) => string
+  }
   /** Icon for palette buttons and tree views. */
   icon: IconRef
+  /** Show this kind's registry icon in the canvas/plan placement cursor bubble. */
+  cursorIcon?: boolean
   /** Tool palette section. Defaults to `category` when omitted. */
   paletteSection?: 'site' | 'structure' | 'furnish'
   /** Optional presentation-only subgroup used by palette surfaces. */
@@ -1645,9 +1811,17 @@ export type RendererSource<N> =
  * A collective renderer for the baked `/viewer` (see `NodeDefinition.bakeReplaceRenderer`):
  * a lazy module whose default export takes all of one level's `replace` nodes and
  * is portaled into that baked level. Three-free indirection, same as `system`.
+ *
+ * `resolve` looks up any node of the scene graph the artifact was baked from.
+ * The baked viewer never loads that graph into `useScene`, so a renderer that
+ * builds from other nodes (its parent site, its siblings) reads them here.
+ * `GlbScene` builds it from its `sceneNodes` prop and leaves it undefined when
+ * the host omits `sceneNodes`.
  */
 export type BakeReplaceRenderer<N> = {
-  module: () => Promise<{ default: ComponentType<{ nodes: N[] }> }>
+  module: () => Promise<{
+    default: ComponentType<{ nodes: N[]; resolve?: GeometryContext['resolve'] }>
+  }>
 }
 
 export type BakeGeometryBuilder<N> = (node: N, ctx: GeometryContext) => Object3D
@@ -1686,6 +1860,8 @@ export type DuplicableConfig = {
   /** 'with-children' preserves the root-only draft lifecycle for childless nodes. */
   subtree?: boolean | 'with-children'
   prepareSubtreeClone?: (args: DuplicateSubtreeCloneArgs) => DuplicateSubtreeCloneResult
+  /** Per-node opt-out, e.g. a post its lean-to generates and counts itself. */
+  allow?: (args: { node: AnyNode }) => boolean
 }
 
 // ─── Capabilities ────────────────────────────────────────────────────
@@ -1792,6 +1968,15 @@ export type Capabilities = {
   ) => { size: [number, number, number]; center?: [number, number, number]; centerY?: number }
   roofAccessory?: RoofAccessoryConfig
   /**
+   * The kind roofs: a node of it is one face of the roof that holds it (a plugin's solved roof
+   * plane), as a segment is one of the roof's masses. A roof lists it in `children` beside its
+   * segments and renders it through the kind's own renderer under the roof's transform, so hiding,
+   * selecting or deleting the roof takes its faces with it; the readers of a roof's extent and
+   * heights (the storey it covers, the walls it stands on, a view's frame) count it through
+   * `outline` and `heightAt`. See `RoofsCapability`.
+   */
+  roofs?: RoofsCapability
+  /**
    * Kind cuts a hole in the ceiling surface it is attached to (e.g. recessed
    * downlights). The viewer's `CeilingSystem` calls this for each child of a
    * ceiling to collect extra holes before triangulating. See `CeilingCutCapability`.
@@ -1807,15 +1992,6 @@ export type Capabilities = {
    * in the editor.
    */
   sceneAction?: SceneActionCapability
-  /**
-   * The node draws the foundation of its parent level itself (a framing plugin that pours the
-   * footing and stem from the building's record). While it returns `true` the generic foundation
-   * the viewer derives from the walls (`genericFoundation`) is not drawn under that level, so
-   * nothing is drawn twice. Only the building's lowest level carries a foundation. A picture shows
-   * the finished house, where the plugin draws none above the ground: it returns `false` while
-   * `isCaptureSessionOn()`, so the generic one is drawn for the picture.
-   */
-  drawsFoundation?: (node: AnyNode) => boolean
   /**
    * Moving parts people run: Play/Stop in the action menu, E, and the
    * walkthrough read this instead of a kind name, so any kind (plugins
@@ -1950,6 +2126,17 @@ export type SlotDeclaration = {
   default?: string
 }
 
+/** How far one paint click spreads: the editor's painter application scopes. */
+export type PaintScopeId = 'single' | 'object' | 'matching' | 'room'
+
+/** A surface's own scope set — see `PaintCapability.scopes`. */
+export type PaintSurfaceScopes = {
+  scopes: PaintScopeId[]
+  labels?: Partial<Record<PaintScopeId, string>>
+  /** The role a click paints under `scope`; the hovered role when omitted. */
+  roleFor?: (scope: PaintScopeId) => string
+}
+
 export type PaintCapability = {
   /**
    * Material-picker target represented by this paint capability. Omit when
@@ -1975,6 +2162,15 @@ export type PaintCapability = {
    * back to the user as the raw id. Return `null` to keep the derived label.
    */
   roleLabel?: (node: AnyNode, role: string) => string | null
+  /**
+   * Optional: the application scopes a surface offers itself, in place of the
+   * derived set (`single`, plus `object` / `matching` / `room` from the node's
+   * slots, asset and `roomScope`). `labels` names a scope over its generic
+   * label; `roleFor` is the role a click paints under a wider scope (a roof
+   * gable's `matching` paints every gable of the roof). Return `null` to keep
+   * the derived set.
+   */
+  scopes?: (node: AnyNode, role: string) => PaintSurfaceScopes | null
   /**
    * Build the node-update patch that applies the new material at
    * `role`. Returned partial is merged into the node by the editor.
@@ -2036,6 +2232,16 @@ export type SceneActionCapability<T = unknown> = {
   activate: (node: AnyNode, target: T, sceneApi: SceneApi) => boolean
 }
 
+export type MechanismPart = {
+  id: string
+  label: string
+  icon?: 'shutters'
+  verb?: 'open' | 'run'
+  has: (node: AnyNode) => boolean
+  isOn: (node: AnyNode, state: InteractiveState) => boolean
+  set: (node: AnyNode, on: boolean) => void
+}
+
 /**
  * A kind's moving parts (a fan's spin, doors, an articulated asset's joints).
  * Operating state is transient: `set` writes `useInteractive`, never the node,
@@ -2043,6 +2249,7 @@ export type SceneActionCapability<T = unknown> = {
  * with a single switch keeps it in `useInteractive.mechanisms`.
  */
 export type MechanismCapability = {
+  parts?: MechanismPart[]
   /** Whether this node has anything to run. */
   has: (node: AnyNode) => boolean
   /** Whether any of its mechanisms is running. */
@@ -2102,6 +2309,8 @@ export type PaintResolveArgs = {
   hitObjectName?: string
   /** Optional: the three.js object that received the pointer hit. Items read userData.slotId off it. */
   hitObject?: Object3D
+  /** Instance hit within an uncompiled InstancedMesh. */
+  instanceId?: number
   /**
    * Optional: the pointer's world ray, so a kind can re-raycast its OWN subtree
    * to pick the precise sub-mesh under the cursor — independent of what the
@@ -2190,6 +2399,22 @@ export type RoofAccessoryConfig = {
 }
 
 /**
+ * One face of the roof holding the node, in that roof's frame: metres, `[x, z]` in its plan and
+ * heights up from its origin. A roof standing unturned at its level's origin holds its faces in
+ * the level's frame.
+ */
+export type RoofsCapability = {
+  /** The face's outline in its roof's plan, corners in order. */
+  outline: (node: AnyNode) => readonly (readonly [x: number, z: number])[]
+  /**
+   * The height of the face's top surface over its roof's origin at a point of its outline. Readers
+   * take a face's lowest and highest points at the outline's corners, so a curved face gives an
+   * outline dense enough to hold them.
+   */
+  heightAt: (node: AnyNode, x: number, z: number) => number
+}
+
+/**
  * Capability for kinds that cut a hole in their host ceiling when the node is
  * attached to a ceiling surface (e.g. recessed downlights). The viewer's
  * `CeilingSystem` queries children of a ceiling for this capability and merges
@@ -2241,6 +2466,12 @@ export type CapabilityCtx = { node: AnyNode }
 export type CutsContext = { nodes: Readonly<Record<AnyNodeId, AnyNode>> }
 
 export type MovableConfig = {
+  /** Resolve the stored pose after snapping, during preview and again on commit. */
+  resolvePosition?: (args: {
+    node: AnyNode
+    position: [number, number, number]
+    nodes: Readonly<Record<string, AnyNode>>
+  }) => [number, number, number]
   axes: ReadonlyArray<'x' | 'y' | 'z'>
   gridSnap?: boolean
   /** Keep an existing floor-placed node on its current level and visual elevation while dragging. */
@@ -2453,6 +2684,8 @@ export type SnappableConfig = {
 export type SnapPointKind = 'start' | 'end' | 'midpoint' | 'center' | 'corners'
 
 export type SurfacesConfig = {
+  /** False makes hosted openings gaps without leaf, frame or threshold; defaults to true. */
+  renderOpeningContent?: (node: AnyNode) => boolean
   hosting?: SurfaceProvider | false
   top?: {
     /** Height above the node origin; point, when supplied, is in the parent XZ frame. */
@@ -2584,11 +2817,11 @@ export type FloorPlacedConfig = {
  */
 export type BatchableConfig = {
   /**
-   * Where the node's batches live. `'level'`: the node is a direct child of a
-   * level; hosted or mounted nodes draw themselves, because their host moves
-   * them without a signal the batch sees. `'wall'`: the node is hosted by a
-   * visible wall that is a level child; the wall's edits, tint and gestures
-   * release it.
+   * Where the node's batches live. `'level'`: the node sits under a level,
+   * directly or through visible host nodes (a cabinet module in its run, a
+   * plate on a table, a lamp on a ceiling); a host's edits, tint and gestures
+   * release it. `'wall'`: the node is hosted by a visible wall that is a level
+   * child, released the same way by the wall.
    */
   scope: 'level' | 'wall'
   /** Transient states in which the node draws its own meshes, such as a running animation. */
@@ -2887,10 +3120,17 @@ export type ParametricDescriptor<N> = {
    * from the inspector. Called with the node AFTER `patch` is merged
    * plus the patch itself (so the hook can tell which field the user
    * touched); whatever it returns is folded into the same update.
+   * `nodes` is the scene the edit lands in, for a kind that sizes itself
+   * off its neighbours; without it the hook sees no neighbours.
    * Direct store/MCP writes bypass it — keep real invariants in
    * `invariants`.
    */
-  derive?: (next: N, patch: Partial<N>, previous?: N) => Partial<N>
+  derive?: (
+    next: N,
+    patch: Partial<N>,
+    previous?: N,
+    nodes?: Readonly<Record<string, AnyNode | undefined>>,
+  ) => Partial<N>
   /**
    * Cross-node companion to `derive`: after an inspector edit lands on
    * this node, return patches for OTHER nodes that must follow to keep
@@ -2959,6 +3199,35 @@ export type ParametricDescriptor<N> = {
    * inspector just slots it in.
    */
   trailingSection?: () => Promise<{ default: ComponentType<{ node: N }> }>
+  /**
+   * Inspector for the selected sub-target (an address such as
+   * `nodeId#placementId/partId` in the viewer's `selectedSubId`) or the node
+   * itself. When present, the generated inspector renders these groups in
+   * place of `groups`, reads field values through `value`, previews with live
+   * overrides and commits each edit once. Kinds without sub-targets omit it.
+   */
+  target?: ParametricTarget<N>
+}
+
+/** Values of target fields, keyed by `ParamField.key`. */
+export type ParamValues = Record<string, unknown>
+
+export type ParametricTargetContext = {
+  sceneApi: SceneApi
+  /** The selected sub-target address, or null when the node itself is selected. */
+  subId: string | null
+  /** Replace the selection, for actions that create the node the user continues with. */
+  select: (nodeId: AnyNodeId) => void
+}
+
+export type ParametricTarget<N> = {
+  groups: (node: N, context: ParametricTargetContext) => ParamGroup<ParamValues>[]
+  value: (node: N, key: string, context: ParametricTargetContext) => unknown
+  /** Live-only node fields that show `patch` while a slider drags; null when an edit has no preview. */
+  preview: (node: N, patch: ParamValues, context: ParametricTargetContext) => Partial<N> | null
+  /** Writes `patch` as one undoable commit. */
+  commit: (node: N, patch: ParamValues, context: ParametricTargetContext) => void
+  actions?: (node: N, context: ParametricTargetContext) => ParamAction<N>[]
 }
 
 export type ParamAction<N> = {
@@ -2977,7 +3246,10 @@ export type ParamGroup<N> = {
   defaultExpanded?: boolean
 }
 
-export type ParamField<N> =
+export type ParamField<N> = {
+  overridden?: boolean
+  resetOverride?: () => void
+} & (
   | {
       key: keyof N
       label?: string
@@ -2986,6 +3258,15 @@ export type ParamField<N> =
       min?: number
       max?: number
       step?: number
+      /** Shown when the node omits the key (an optional field with a schema-level fallback). */
+      default?: number
+      /**
+       * The nodes the field edits. A multi-selection shows it while any selected
+       * node qualifies and reads and writes only those; a single node that does
+       * not qualify hides it. Unlike `visibleIf`, one non-qualifying node does
+       * not hide it for the whole selection.
+       */
+      appliesTo?: (n: N) => boolean
       visibleIf?: (n: N) => boolean
       customEditor?: ComponentType
     }
@@ -3007,6 +3288,14 @@ export type ParamField<N> =
       display?: 'select' | 'segmented'
       visibleIf?: (n: N) => boolean
     }
+  | {
+      key: keyof N
+      label?: string
+      kind: 'text'
+      /** Shows the value without an input. */
+      readOnly?: boolean
+      visibleIf?: (n: N) => boolean
+    }
   | { key: keyof N; label?: string; kind: 'vec3'; visibleIf?: (n: N) => boolean }
   | { key: keyof N; label?: string; kind: 'color'; visibleIf?: (n: N) => boolean }
   | { key: keyof N; label?: string; kind: 'material'; visibleIf?: (n: N) => boolean }
@@ -3023,6 +3312,7 @@ export type ParamField<N> =
       component: ComponentType<{ node: N; onUpdate: (patch: Partial<N>) => void }>
       visibleIf?: (n: N) => boolean
     }
+)
 
 export type Issue = { field?: string; msg: string; severity?: 'error' | 'warning' }
 
@@ -3117,6 +3407,7 @@ export interface NodeRegistry {
   has: (kind: string) => boolean
   get: (kind: string) => AnyNodeDefinition | undefined
   entries: () => IterableIterator<[string, AnyNodeDefinition]>
+  kindEntries: () => IterableIterator<[string, AnyNodeDefinition]>
   schemas: () => ZodObject<any>[]
   readonly size: number
 }

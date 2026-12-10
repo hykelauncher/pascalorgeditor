@@ -1,16 +1,21 @@
 import {
+  type LawnFacts,
   type NodeDeletionPlan,
   type NodeDeletionScene,
   nodeRegistry,
   planNodeDeletion,
   previewDefaultGutterRefresh,
   validateNodeRelations,
+  wouldCreateHierarchyCycle,
 } from '@pascal-app/core'
 import {
+  lawnPatchFacts,
   scriptedFieldRefusal,
   unknownMaterialPresetRefusal,
 } from '@pascal-app/core/agent-operations'
-import { AnyNode, type AnyNodeId, nodeKindOf, parseNode } from '@pascal-app/core/schema'
+import { isAgentRefusal } from '@pascal-app/core/agent-tools'
+import { type AnyNode, type AnyNodeId, parseNode } from '@pascal-app/core/schema'
+import { coreNodeKinds, parseRegisteredNode } from '../bridge/parse-registered-node'
 import type { Patch } from '../bridge/scene-bridge'
 
 export type PatchRefusalCode =
@@ -30,6 +35,14 @@ export type PatchRefusalCode =
   | 'roof_level'
   | 'roof_level_holds_storey'
   | 'roof_level_on_top'
+  | 'invalid_input'
+  | 'no_site'
+  | 'ambiguous_site'
+  | 'lawn_work_budget'
+  | 'lawn_empty'
+  | 'lawn_terrain_budget'
+
+export type LawnPatchFacts = LawnFacts & { lawnId: string }
 
 /**
  * A check apply_patch runs over the whole patch before applying it, registered by the module that
@@ -95,8 +108,6 @@ const IMMUTABLE_FIELDS = [
   ['children', 'immutable_field'],
 ] as const
 
-const CORE_KINDS = new Set<string>(AnyNode.options.map(nodeKindOf))
-
 const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 /**
@@ -111,7 +122,7 @@ function schemaIssues(node: Record<string, unknown>): Set<string> | null {
   const schema = nodeRegistry.get(type)?.schema as
     | { safeParse: (value: unknown) => { success: boolean; error?: { issues: ZodIssueLike[] } } }
     | undefined
-  if (!(schema || CORE_KINDS.has(type))) return null
+  if (!(schema || coreNodeKinds.has(type))) return null
   const result = schema ? schema.safeParse(node) : parseNode(node)
   const issues = result.success ? [] : (result.error?.issues ?? [])
   return new Set(issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`))
@@ -162,10 +173,11 @@ export function assertPatchKeepsIdentity(
   nodes: Readonly<Record<string, AnyNode>>,
   rootNodeIds: readonly AnyNodeId[],
   planDeletion?: (scene: NodeDeletionScene, ids: AnyNodeId[]) => NodeDeletionPlan,
-): void {
+): LawnPatchFacts[] {
   // What the patch writes, over the scene; the whole scene is copied only for a preview that reads
   // all of it (deletes, gutter refreshes, a reparent), so an edit reads only the ids it names.
   const written = new Map<string, AnyNode>()
+  const lawns = new Map<string, number>()
   let whole: NodeDeletionScene | null = null
   const scene = (): NodeDeletionScene => {
     if (!whole) {
@@ -222,9 +234,16 @@ export function assertPatchKeepsIdentity(
 
   patches.forEach((patch, index) => {
     if (patch.op === 'create') {
-      // Parse like the store does, so defaults such as an empty `children`
-      // list exist for later ops in the patch; the bridge reports schema errors.
-      const parsed = parseNode(patch.node)
+      const parsed = parseRegisteredNode(patch.node)
+      if (parsed.success) {
+        if (coreNodeKinds.has(patch.node.type)) {
+          patch.node = parsed.data
+        } else {
+          // Keep the allocated id. The bridge needs the original fields for plugin transforms.
+          patch.node = { ...patch.node }
+          patch.node.id ??= parsed.data.id
+        }
+      }
       const node = (parsed.success ? parsed.data : patch.node) as AnyNode & { id?: unknown }
       if (typeof node?.id !== 'string') return
       const preset = unknownMaterialPresetRefusal(node as Record<string, unknown>)
@@ -248,7 +267,16 @@ export function assertPatchKeepsIdentity(
           `invalid patch: patches[${index}] create parentId "${patch.parentId}" not found`,
         )
       }
+      if (wouldCreateHierarchyCycle(node.id as AnyNodeId, parentId as AnyNodeId | null, at)) {
+        throw new PatchRefusedError(
+          'invalid_parent',
+          index,
+          node.id,
+          `create cannot place "${node.id}" under ${JSON.stringify(parentId)}: it would create a hierarchy cycle.`,
+        )
+      }
       put({ ...node, parentId } as AnyNode)
+      if (node.type === 'lawn') lawns.set(node.id, index)
       const parent = parentId ? at(parentId) : undefined
       if (parent) put(withChild(parent, node.id))
       return
@@ -287,6 +315,7 @@ export function assertPatchKeepsIdentity(
       const preset = unknownMaterialPresetRefusal(data, current as Record<string, unknown>)
       if (preset) throw new PatchRefusedError('invalid_update', index, patch.id, preset)
       const merged = { ...current, ...data } as AnyNode
+      if (current.type === 'lawn') lawns.set(current.id, index)
       const issuesAfter = schemaIssues(merged as Record<string, unknown>)
       if (issuesAfter && issuesAfter.size > 0) {
         const issuesBefore = schemaIssues(current as Record<string, unknown>) ?? new Set<string>()
@@ -301,6 +330,15 @@ export function assertPatchKeepsIdentity(
         }
       }
       if ('parentId' in data && data.parentId !== current.parentId) {
+        const newParentId = typeof data.parentId === 'string' ? (data.parentId as AnyNodeId) : null
+        if (wouldCreateHierarchyCycle(patch.id, newParentId, at)) {
+          throw new PatchRefusedError(
+            'invalid_parent',
+            index,
+            patch.id,
+            `update cannot move "${patch.id}" under ${JSON.stringify(data.parentId)}: it would create a hierarchy cycle.`,
+          )
+        }
         const newParent = typeof data.parentId === 'string' ? at(data.parentId) : undefined
         if (!(newParent && Array.isArray((newParent as { children?: unknown }).children))) {
           throw new PatchRefusedError(
@@ -343,6 +381,18 @@ export function assertPatchKeepsIdentity(
       // call, and wall merges and kind cascades depend on the whole id list,
       // so plan the run together once it ends.
       if (patches[index + 1]?.op !== 'delete') flushDeletes(index)
+    }
+  })
+  // Read the final dry-run scene: a later op may add/remove the paving a brushed lawn clears.
+  return [...lawns].flatMap(([id, index]) => {
+    const node = at(id)
+    if (!node) return []
+    try {
+      const facts = lawnPatchFacts(node, {}, scene().nodes)
+      return facts ? [{ lawnId: id, ...facts }] : []
+    } catch (error) {
+      if (!isAgentRefusal(error)) throw error
+      throw new PatchRefusedError(error.code as PatchRefusalCode, index, id, error.message)
     }
   })
 }

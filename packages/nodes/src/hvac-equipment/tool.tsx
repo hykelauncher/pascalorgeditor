@@ -5,6 +5,7 @@ import {
   type GridEvent,
   HvacEquipmentNode,
   resolveSupportSlabPatch,
+  usePascalI18n,
   useScene,
 } from '@pascal-app/core'
 import {
@@ -15,7 +16,7 @@ import {
   useEditor,
 } from '@pascal-app/editor'
 import { alignDrawPoint, clearDrawAlignment } from '@pascal-app/editor/distribution'
-import { useViewer } from '@pascal-app/viewer'
+import { prepareTranslucentPreview, usePreviewObject3D, useViewer } from '@pascal-app/viewer'
 import { Html } from '@react-three/drei'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { subscribeAccessorySnapping } from '../shared/accessory-snapping'
@@ -41,6 +42,7 @@ function snap(value: number, step: number): number {
  * inspector after placement.
  */
 const HvacEquipmentTool = () => {
+  const i18n = usePascalI18n()
   const activeLevelId = useViewer((s) => s.selection.levelId)
   const toolDefaults = useEditor((s) => s.toolDefaults['hvac-equipment'])
   const [cursor, setCursor] = useState<[number, number, number] | null>(null)
@@ -56,15 +58,9 @@ const HvacEquipmentTool = () => {
       }),
     [toolDefaults],
   )
-  const ghost = useMemo(() => {
+  const ghost = usePreviewObject3D(() => {
     const group = buildHvacEquipmentGeometry(previewNode)
-    group.traverse((child) => {
-      const mesh = child as { material?: { transparent: boolean; opacity: number } }
-      if (mesh.material) {
-        mesh.material.transparent = true
-        mesh.material.opacity = PREVIEW_OPACITY
-      }
-    })
+    prepareTranslucentPreview(group, { opacity: PREVIEW_OPACITY })
     return group
   }, [previewNode])
 
@@ -140,7 +136,7 @@ const HvacEquipmentTool = () => {
     }
   }, [activeLevelId, toolDefaults])
 
-  if (!activeLevelId || !cursor) return null
+  if (!activeLevelId || !cursor || !ghost) return null
 
   return (
     <LevelOffsetGroup>
@@ -154,7 +150,9 @@ const HvacEquipmentTool = () => {
         zIndexRange={[100, 0]}
       >
         <div className="flex items-center gap-2 whitespace-nowrap rounded-full border border-border/60 bg-background/90 px-4 py-1.5 text-xs tabular-nums shadow-sm backdrop-blur">
-          <span className="font-medium text-foreground">R/T rotate</span>
+          <span className="font-medium text-foreground">
+            {i18n._({ id: 'node.hvacEquipment.tool.rTRotate', message: 'R/T rotate' })}
+          </span>
         </div>
       </Html>
     </LevelOffsetGroup>

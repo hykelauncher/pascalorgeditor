@@ -1,15 +1,20 @@
 import {
   AnyNode,
   type AnyNodeId,
+  ancestorOfKind,
   collectionIdsOf,
   generateId,
   generateSceneMaterialId,
   getArtifactStore,
   isDerivedNode,
+  isElementNode,
+  isNodeDuplicable,
   isStoreyContent,
   type LevelNode,
   nodeRegistry,
   type ParsedBuildJson,
+  remapCopiedBindings,
+  remapElementReferences,
   remapMeasurementReferences,
   runAsSingleSceneHistoryStep,
   SceneMaterial,
@@ -156,7 +161,7 @@ function isClipboardRoot(
 }
 
 function isCopyableRootType(node: AnyNode) {
-  if (isDerivedNode(node)) return false
+  if (isDerivedNode(node) || !isNodeDuplicable(node)) return false
   if (COPYABLE_ROOT_TYPES.has(node.type)) return true
   const definition = nodeRegistry.get(node.type)
   return !!definition && definition.capabilities?.duplicable !== false
@@ -287,6 +292,8 @@ function remapNodeReferences(
   delete metadata.isTransient
   ;(clone as Record<string, unknown>).metadata = metadata
 
+  remapElementReferences(clone, idMap)
+  if (isElementNode(clone)) clone.containedIn = targetLevel.id
   return AnyNode.parse(clone)
 }
 
@@ -488,14 +495,19 @@ export async function pasteSystemEditorClipboardToLevel(
   return applyClipboardPayloadToLevel(payload, targetLevel.id, refused)
 }
 
-/** The script and GLB a scripted node, a room's floor script or a wall's face scripts reference. */
+/**
+ * The script and GLB a scripted node, a room's floor script, a slab's surface script or a wall's
+ * face scripts reference.
+ */
 function artifactHashes(node: AnyNode): string[] {
   const sources =
     node.type === 'zone'
       ? [node.floor?.script]
-      : node.type === 'wall'
-        ? [node.finishScripts?.a, node.finishScripts?.b]
-        : ['source' in node ? node.source : undefined]
+      : node.type === 'slab'
+        ? [node.surfaceScript]
+        : node.type === 'wall'
+          ? [node.finishScripts?.a, node.finishScripts?.b]
+          : ['source' in node ? node.source : undefined]
   return sources.flatMap((source) =>
     typeof source === 'object' && source?.kind === 'script' ? [source.script, source.artifact] : [],
   )
@@ -660,6 +672,10 @@ function applyClipboardPayloadToLevel(
     }
   }
 
+  const copiedNodes = new Map(pastedNodes.map((node) => [node.id, node]))
+  const get = (id: string) => copiedNodes.get(id) ?? scene.nodes[id]
+  const destinationBuilding = ancestorOfKind(get, targetLevel, 'building') ?? null
+  for (const node of pastedNodes) remapCopiedBindings(node, idMap, destinationBuilding, get)
   fitOpeningsToPastedWalls(pastedNodes, scene.nodes)
 
   if (pastedNodes.length === 0) {

@@ -7,7 +7,6 @@ import {
   emitter,
   type GridEvent,
   LinesetNode,
-  sceneRegistry,
   useScene,
 } from '@pascal-app/core'
 import {
@@ -31,6 +30,7 @@ import {
   collectGhostAlignmentCandidates,
   resolveGhostAlignment,
 } from '../shared/ghost-alignment'
+import { hideNodeForPreview } from '../shared/node-batch/release'
 import { type RunMoveConnectivity, startRunMoveConnectivity } from '../shared/run-move-connectivity'
 
 type Vec3 = [number, number, number]
@@ -131,16 +131,14 @@ export const MoveLinesetTool: React.FC<{ node: AnyNode }> = ({ node }) => {
       useViewer.getState().selection.levelId ?? node.parentId,
     )
 
-    // Moving an existing run: hide its 3D MESH imperatively (NOT the store
-    // `visible` flag — the 2D floor plan skips `visible:false` nodes, so a
-    // store hide makes the run vanish in 2D / split view). The ghost stands
-    // in until commit; the real mesh is restored on cancel / unmount.
+    // Moving an existing run: release from the node batch and hide its 3D mesh
+    // imperatively (NOT the store `visible` flag — 2D floor plan skips
+    // `visible:false` nodes). Restoring reveals and re-queues it on cancel.
     const existedAtStart = !isNew && !!useScene.getState().nodes[nodeId]
+    const restoreHidden = existedAtStart ? hideNodeForPreview(nodeId) : null
     const setMeshHidden = (hidden: boolean) => {
-      const obj = sceneRegistry.nodes.get(nodeId)
-      if (obj) obj.visible = !hidden
+      if (!hidden) restoreHidden?.()
     }
-    if (existedAtStart) setMeshHidden(true)
 
     // Carry connected fittings (+ their other runs) as the whole run slides.
     // Snapshot once at drag start; only existing runs are mated to anything.
@@ -188,10 +186,11 @@ export const MoveLinesetTool: React.FC<{ node: AnyNode }> = ({ node }) => {
         triggerSFX('sfx:grid-snap')
       }
       prevSnapRef.current = cur
-      hasMovedRef.current = true
       const nextPath = originalPath.map(([x, y, z]) => [x + dx, y, z + dz] as Vec3)
+      // Connected joints that cannot follow hold the last shown frame.
+      if (connectivity && !connectivity.preview({ path: nextPath })) return
+      hasMovedRef.current = true
       setPreview(nextPath)
-      connectivity?.preview({ path: nextPath })
     }
 
     const commit = (event: GridEvent) => {
@@ -204,12 +203,21 @@ export const MoveLinesetTool: React.FC<{ node: AnyNode }> = ({ node }) => {
         event.nativeEvent?.stopPropagation?.()
         return
       }
-      committed = true
       const finalPath = previewPathRef.current
+      const creating = isNew && !useScene.getState().nodes[nodeId]
+      // Fold connected-fitting / sibling-run follow-updates into the SAME
+      // batch as the moved run so the whole joint is one undo step.
+      const followUpdates =
+        creating || !connectivity ? [] : connectivity.commitUpdates({ path: finalPath })
+      if (!followUpdates) {
+        event.nativeEvent?.stopPropagation?.()
+        return
+      }
+      committed = true
 
       useScene.temporal.getState().resume()
       let selectId = nodeId
-      if (isNew && !useScene.getState().nodes[nodeId]) {
+      if (creating) {
         const created = LinesetNode.parse({
           ...(node as Record<string, unknown>),
           path: finalPath,
@@ -225,9 +233,6 @@ export const MoveLinesetTool: React.FC<{ node: AnyNode }> = ({ node }) => {
         ])
         selectId = created.id as AnyNodeId
       } else {
-        // Fold connected-fitting / sibling-run follow-updates into the SAME
-        // batch as the moved run so the whole joint is one undo step.
-        const followUpdates = connectivity?.commitUpdates({ path: finalPath }) ?? []
         useScene
           .getState()
           .updateNodes([

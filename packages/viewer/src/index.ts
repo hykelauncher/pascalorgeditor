@@ -5,6 +5,7 @@
 
 export type { SurfaceRole } from '@pascal-app/core'
 export { ErrorBoundary } from './components/error-boundary'
+export { NodeChildren } from './components/renderers/node-children'
 // Stage A wrap-exports for the rest of the kinds — `@pascal-app/nodes`
 // registers each via `def.renderer` (and `def.system` when present)
 // Generic dispatch component used by recursive renderers (e.g. level →
@@ -12,6 +13,9 @@ export { ErrorBoundary } from './components/error-boundary'
 // `@pascal-app/nodes/<kind>/renderer.tsx` and are loaded by the registry
 // — no per-kind re-exports needed.
 export { NodeRenderer } from './components/renderers/node-renderer'
+// The generic renderer of a kind that ships `def.geometry`, for a kind's renderer that draws
+// something beside its built group.
+export { ParametricNodeRenderer } from './components/renderers/parametric-node-renderer'
 export {
   default as Viewer,
   pendingSceneBuildCount,
@@ -23,6 +27,10 @@ export {
   default as BVHEcctrl,
   type MovementInput,
 } from './components/viewer/bvh-ecctrl'
+export {
+  DroneController,
+  type DroneControllerProps,
+} from './components/viewer/drone-controller'
 export {
   buildGlbInteractiveItems,
   GlbInteractive,
@@ -46,16 +54,18 @@ export {
   CROUCH_WALK_SPEED,
   EYE_LERP_SPEED,
   GlbWalkthroughController,
+  type GlbWalkthroughControllerProps,
   STAND_CAPSULE,
   STAND_CLEARANCE,
   STAND_FLOAT_HEIGHT,
   WALKTHROUGH_FOV,
 } from './components/viewer/glb-walkthrough-controller'
-export type { HoverStyle, HoverStyles } from './components/viewer/post-processing'
 export {
-  DEFAULT_HOVER_STYLES,
-  SSGI_PARAMS,
-} from './components/viewer/post-processing'
+  LiveWalkthroughController,
+  type LiveWalkthroughControllerProps,
+} from './components/viewer/live-walkthrough-controller'
+export type { HoverStyle, HoverStyles } from './components/viewer/post-processing'
+export { DEFAULT_HOVER_STYLES } from './components/viewer/post-processing'
 export {
   SceneAtmosphere,
   type SceneAtmosphereSource,
@@ -67,7 +77,16 @@ export {
   SceneGroundReplacement,
   useSceneGroundReplacement,
 } from './components/viewer/scene-ground-replacement'
+export { isSectionObject, SectionGroup } from './components/viewer/section-group'
+export {
+  type CalloutAction,
+  type CalloutText,
+  SelectionCallout,
+  type SelectionCalloutProps,
+} from './components/viewer/selection-callout'
+export { SiteSurfaceScope } from './components/viewer/site-surface-scope'
 export { applyWalkthroughCameraClipping } from './components/viewer/viewer-camera'
+export { useViewerEngine } from './components/viewer/viewer-island'
 export {
   isViewerPresentationTextureBorrowed,
   markViewerPresentationTextureBorrowed,
@@ -83,9 +102,11 @@ export { useAssetUrl } from './hooks/use-asset-url'
 export { useGLTFKTX2 } from './hooks/use-gltf-ktx2'
 export { useLibraryMaterialsVersion } from './hooks/use-library-materials-version'
 export { useNodeEvents } from './hooks/use-node-events'
-export { ASSETS_CDN_URL, resolveAssetUrl, resolveCdnUrl } from './lib/asset-url'
+export { resolveAssetUrl, resolveCdnUrl } from './lib/asset-url'
 export { backdropColors, backdropGradient, deepSkyColor, horizonHazeColor } from './lib/backdrop'
 export { applyWorldScaleBoxUVs } from './lib/box-uv'
+export { createBatchSettleWindow, notifyUserEditCommitted } from './lib/committed-edit'
+export { pendingCompiledFrameCount, settleCompiledFrames } from './lib/compiled-frame-sync'
 // CSG primitives — used by chimney's roof-trim and other kinds whose
 // geometry subtracts pieces against their host. Lives in viewer
 // because three-bvh-csg / three-mesh-bvh are viewer-only deps.
@@ -102,9 +123,51 @@ export {
   prepareBrushForCSG,
   SUBTRACTION,
 } from './lib/csg-utils'
+export {
+  createDaylightGroundMaterial,
+  DAYLIGHT_GROUND,
+  DAYLIGHT_PARCEL,
+  daylightGroundColor,
+} from './lib/daylight/ground'
+export {
+  type DaylightSite,
+  type LatLng,
+  type LocationSource,
+  requestDeviceLocation,
+  resolveLocation,
+} from './lib/daylight/location'
+export { type DaylightAtmosphereSource, isDaylightAtmosphere } from './lib/daylight/look'
+export { notifyRoomMaterialsChanged } from './lib/daylight/material-events'
+export { WEATHER_COVER, type Weather } from './lib/daylight/sky'
+export {
+  presetInstant,
+  type SkyPhase,
+  skyPhase,
+  solarClockInstant,
+  solarClockMinutes,
+  solarPosition,
+  sunEvents,
+  type TimeOfDay,
+  type TimeTarget,
+} from './lib/daylight/solar'
+export {
+  type TimeTransitionOptions,
+  timeTargetMinutes,
+  transitionTimeOfDay,
+} from './lib/daylight/time-transition'
 export type { DisplayState } from './lib/display-state'
 export { disposeObject3DResources } from './lib/dispose-object3d'
+export {
+  createDroneInput,
+  DRONE_SLOW_MULTIPLIER,
+  type DroneInput,
+  type DroneLook,
+  seedDroneLook,
+  stepDroneFlight,
+  turnFirstPersonLook,
+} from './lib/drone-flight'
 export type { EdgeMode } from './lib/edge-style'
+export { getUnhighlightedMaterial, markHighlight, tintEmissive } from './lib/editor-highlight'
 export {
   BLOCK_MASONRY,
   concreteMaterial,
@@ -112,7 +175,25 @@ export {
   masonryMaterial,
   STRUCTURE_COLORS,
 } from './lib/foundation-materials'
+export {
+  afterNextViewerFrame,
+  flushAfterViewerFrame,
+  holdViewerFrames,
+  requestViewerFrame,
+} from './lib/frame-demand'
+export { geometryShapeHash, sameGeometryShape } from './lib/geometry-shape-hash'
 export { preserveGltfUnlit } from './lib/gltf-unlit'
+export {
+  diffGpuWorkCounters,
+  type GpuWorkCounters,
+  installGpuWorkCounters,
+  readGpuWorkCounters,
+  recordPerfBatchMerge,
+  recordPerfBatchRebuild,
+  recordPerfBatchRelease,
+  resetGpuWorkCounters,
+  zeroGpuWorkCounters,
+} from './lib/gpu-pass-timing'
 export { PERF_OVERLAY_ENABLED } from './lib/gpu-perf'
 export {
   groundWindowBoxNow,
@@ -131,6 +212,23 @@ export {
   temporarilyHideNodeTypes,
   unionRegisteredNodeBounds,
 } from './lib/hero-pose'
+export * from './lib/id-buffer'
+export {
+  buildIdResolver,
+  ID_BUFFER_MAX_EDGE,
+  type IdPassRequest,
+  type IdPassResult,
+  type IdPassStats,
+  isGlassMaterial,
+  renderIdBuffer,
+} from './lib/id-pass'
+export {
+  attachLegacyIntentFollowerPreview,
+  getLegacyIntentFollowerPreviewIds,
+  hasActiveLegacyIntentFollowerPreview,
+  isLegacyIntentFollowerPreviewActive,
+  subscribeLegacyIntentFollowerPreview,
+} from './lib/intent-follower-preview'
 export {
   applyIsolation,
   clearIsolation,
@@ -151,6 +249,7 @@ export {
   ZONE_LAYER,
 } from './lib/layers'
 export { holdLiveFrame } from './lib/live-frame-hold'
+export { materialShows } from './lib/material-shows'
 export {
   applyMaterialPresetToMaterials,
   BLUEPRINT_PALETTE,
@@ -162,6 +261,7 @@ export {
   createMaterial,
   createMaterialFromPreset,
   createMaterialFromPresetRef,
+  createSolarPanelTexture,
   createSurfaceRoleMaterial,
   DEFAULT_CEILING_MATERIAL,
   DEFAULT_DOOR_MATERIAL,
@@ -173,30 +273,56 @@ export {
   DEFAULT_WINDOW_MATERIAL,
   disposeMaterial,
   getMaterialTextureVersion,
+  getSolarPanelDefaultMaterial,
   glassMaterial,
   MONO_PALETTE,
   materialCastsShadow,
+  materialMapsSettled,
   materialTextureLoadState,
+  maybeApplyGlassFresnel,
   PRESET_PALETTES,
   type RenderShading,
   registerMaterialCacheCleanup,
   resolveMaterialRef,
   resolveSlotDefaultMaterial,
   resolveSurfaceColor,
+  SOLAR_PANEL_DEFAULT_REF,
   setSlotDefaultOverrides,
   WHITE_PALETTE,
 } from './lib/materials'
+export * from './lib/measurement-label'
+export * from './lib/measurement-presentation'
 export { mergedOutline } from './lib/merged-outline-node'
 export { createNodeTopSurfaceHeightSampler } from './lib/node-top-surface-height'
+export {
+  getOverlaySceneDepth,
+  setOverlaySceneDepth,
+  subscribeOverlaySceneDepth,
+} from './lib/overlay-scene-depth'
 export * from './lib/perf-actions'
 export { type PerfBatchStats, publishPerfBatchStats } from './lib/perf-panel-store'
+export { pendingPerfWork, pendingSceneWork } from './lib/perf-pending-work'
 export * from './lib/perf-tracks'
+export {
+  acquirePlainGeometryBuffers,
+  materialForGeometrySlot,
+  type PlainGeometryAppearance,
+  plainGeometryToObject3D,
+} from './lib/plain-geometry'
 export {
   hasMaterialsForGroups,
   markPureRaycast,
+  resolveHitSubId,
   type ViewerBreadcrumb,
   type ViewerBreadcrumbHandler,
 } from './lib/pointer-events'
+export { SSGI_PARAMS } from './lib/post-fx-params'
+export {
+  cloneOwnedMaterial,
+  prepareTranslucentPreview,
+  type TranslucentPreviewOptions,
+  usePreviewObject3D,
+} from './lib/preview-object'
 export {
   cloneWithProceduralEmission,
   decorateProceduralEmission,
@@ -231,6 +357,12 @@ export {
   revealTimingAt,
 } from './lib/reveal-schedule'
 export { planRevealWindows, type RevealWindow } from './lib/reveal-windows'
+export { temporarilyShowScanPoints } from './lib/scan-points'
+export {
+  familyForNode,
+  sceneFamilies,
+  VIEWER_FAMILIES,
+} from './lib/scene-families'
 export { createSceneSupportHeightSampler } from './lib/scene-support-height'
 export {
   getSceneTheme,
@@ -240,19 +372,24 @@ export {
 } from './lib/scene-themes'
 export {
   type HiddenReason,
+  heldReasons,
   hideFromScene,
+  modelLayerMask,
   showInScene,
   temporarilyShowPresentation,
   temporarilyShowShadowOnly,
 } from './lib/scene-visibility'
 export { SCRIPTED_MODEL_FLAG } from './lib/scripted-opening'
+export { filterSectionHits, type SectionAxis, type SectionShadows } from './lib/section'
+export { sectionBounds } from './lib/section-bounds'
+export { sortBatchByGeometryThenDepth } from './lib/shared-batch-builds'
 export {
-  SITE_FOUNDATION,
   SITE_GROUND,
+  SITE_HORIZON,
   type SiteGroundRole,
-  siteFoundation,
   siteGround,
   siteSurfaces,
+  temporarilyHideSiteSurfaces,
   temporarilyVeilGround,
 } from './lib/site-surfaces'
 export {
@@ -283,6 +420,7 @@ export {
   textureMapForSlot,
 } from './lib/texture-reference'
 export { packNormalToRGB, unpackRGBToNormal } from './lib/tsl-compat'
+export { isTypingTarget } from './lib/typing-target'
 export {
   AMBIANCE_SECONDS,
   ambianceNow,
@@ -295,27 +433,62 @@ export {
   stepAmbianceProgress,
   temporarilyWithoutAmbiance,
   UNDERGROUND_RIM,
-  UNDERGROUND_RING,
   undergroundAmbianceNode,
 } from './lib/underground-ambiance'
+export {
+  ASSETS_CDN_URL,
+  configureViewer,
+  getViewerConfig,
+  type ViewerConfig,
+} from './lib/viewer-config'
+export {
+  beginViewportInput,
+  commitViewportInput,
+  discardViewportInput,
+  isViewportTelemetryActive,
+  noteViewportInput,
+  notifyViewportActivity,
+  registerViewportTelemetryCollector,
+  type ViewportBuildBaseline,
+  type ViewportInputOptions,
+  ViewportTelemetryCollector,
+  type ViewportTelemetryOptions,
+  viewportBuildBaseline,
+} from './lib/viewport-telemetry'
+export { createWalkthroughInput, type WalkthroughInput } from './lib/walkthrough-input'
+export {
+  WALKTHROUGH_DEFAULT_SPEEDS,
+  WALKTHROUGH_SEE_DISTANCE,
+  type WalkthroughSpeeds,
+} from './lib/walkthrough-settings'
+export { filterXrayHits, xrayActive } from './lib/xray'
 export { createZoneShape, createZoneWallGeometry } from './lib/zone-geometry'
+export {
+  type FirstPersonHudState,
+  useFirstPersonHud,
+  type WalkthroughInteract,
+  type WalkthroughSeenInteract,
+} from './store/use-first-person-hud'
 export type { LightSource } from './store/use-item-light-pool'
 export { catalogLightSource, useItemLightPool } from './store/use-item-light-pool'
 export {
-  anyGroundVeiled,
   applyCountryUnitDefault,
   DEFAULT_UNDERGROUND_LOOK,
   default as useViewer,
   type GroundMode,
   groundVeiled,
   type MetricNotation,
+  type RenderQuality,
+  type RenderQualityChoice,
   siteGroundShown,
   type UndergroundEdge,
   type UndergroundLook,
   type UndergroundTransition,
+  type WalkthroughMovement,
   type WallMode,
 } from './store/use-viewer'
 export {
+  CEILING_CAP_MESH,
   CEILING_REGION_MESH,
   type CeilingRegionMaterial,
   CeilingSystem,
@@ -371,8 +544,21 @@ export { ElevatorInteractionSystem } from './systems/elevator/elevator-interacti
 // elevation under its footprint. Replaces the per-kind elevation block
 // that used to live inside `ItemSystem`.
 export { FloorElevationSystem } from './systems/floor-elevation/floor-elevation-system'
+export {
+  notifyNodeGeometryRebuilt,
+  subscribeNodeGeometryRebuilds,
+} from './systems/geometry/geometry-rebuild-notifications'
+export {
+  type GeometryFailure,
+  setGeometryFailure,
+  useGeometryStatus,
+} from './systems/geometry/geometry-status'
 export { GuideSystem } from './systems/guide/guide-system'
-export { InteractiveSystem } from './systems/interactive/interactive-system'
+export {
+  InteractiveSystem,
+  type InteractiveSystemProps,
+} from './systems/interactive/interactive-system'
+export { openingSettled, proceduralSettled } from './systems/interactive/opening-settled'
 export {
   type ScriptedClipActions,
   ScriptedClips,
@@ -383,14 +569,27 @@ export {
 // manages item-mounted light sources.
 export { ItemSystem } from './systems/item/item-system'
 export { ItemLightSystem } from './systems/item-light/item-light-system'
+export { itemLightsForCapture } from './systems/item-light/pooled-lights'
 export { LevelSystem } from './systems/level/level-system'
 export {
   EXPLODED_GAP,
   getLevelPresentationY,
+  levelVisibilityKey,
   presentLevelsForCapture,
   snapLevelsToTruePositions,
 } from './systems/level/level-utils'
-export { getRoofMaterialArray, levelWallCladdingRef } from './systems/roof/roof-materials'
+export {
+  ROOF_GABLE_LEFT_MATERIAL_INDEX,
+  ROOF_GABLE_RIGHT_MATERIAL_INDEX,
+  ROOF_HEEL_MATERIAL_INDEX,
+  ROOF_RENDER_MATERIAL_COUNT,
+} from './systems/roof/roof-material-slots'
+export {
+  getRoofMaterialArray,
+  levelWallCladdingRef,
+  levelWallFaceRef,
+  useLevelWallRefs,
+} from './systems/roof/roof-materials'
 // Generic roof-segment primitives. Kinds that compose CSG against
 // the roof shell (chimney's self-trim, dormer's virtual-segment cut)
 // read these through the public surface. No kind-specific helpers
@@ -409,6 +608,7 @@ export {
   remapRoofShellFaces,
   roofCsgDummyMats,
   type SurfaceFrame,
+  splitRoofWallBandFaces,
 } from './systems/roof/roof-system'
 export { ScanSystem } from './systems/scan/scan-system'
 // Pure slab geometry generator — composed into the registry-driven slab
@@ -439,8 +639,10 @@ export {
 export {
   getWallFaceBaseAt,
   getWallFinishData,
+  getWallFinishPaletteKey,
   getWallFinishRefs,
   type WallFinishGeometryData,
+  type WallUnderpinningPalette,
 } from './systems/wall/wall-finish-data'
 export {
   getMaterialsForWall,
@@ -458,15 +660,20 @@ export {
   generateExtrudedWall,
   getPendingWallRebuildCount,
   isWallInitialBuildActive,
+  repairDeferredWallTJunctions,
   runWallBuildFrame,
   type WallGeometryAdapter,
   type WallGeometryAdapterContext,
   WallSystem,
+  type WallTJunctionMode,
 } from './systems/wall/wall-system'
 export {
+  advanceWindowAnimations,
   poseWindowMovingParts,
   WindowAnimationSystem,
 } from './systems/window/window-animation-system'
+export { restoreWindowRollerShutter } from './systems/window/window-roller-shutter'
 export { buildWindowPreviewMesh, WindowSystem } from './systems/window/window-system'
 export { ZoneSystem } from './systems/zone/zone-system'
+export * from './telemetry'
 export { useImmersiveXRPresentation } from './xr/presentation-context'

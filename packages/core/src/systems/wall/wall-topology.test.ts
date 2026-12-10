@@ -12,7 +12,12 @@ import {
   useScene,
   type WallTopologyChanges,
 } from '../../index'
-import { detectOpenWallEnds, extractRooms } from '../../lib/room-graph'
+import {
+  detectOpenWallEnds,
+  extractRooms,
+  wallEndJoinCandidate,
+  wallEndJoinCandidates,
+} from '../../lib/room-graph'
 import { encodeTerrainField } from '../../lib/terrain-codec'
 import { applyHeightPatch, createTerrainField, flattenPatch } from '../../lib/terrain-field'
 import { type AnyNode, type AnyNodeId, DoorNode, WallNode, ZoneNode } from '../../schema'
@@ -471,6 +476,53 @@ describe('planWallInsertion', () => {
         ),
       ).toBe(true)
     }
+  })
+})
+
+describe('splitting a sloped wall', () => {
+  const hostPieces = (nodes: Record<AnyNodeId, AnyNode>) => {
+    const result = planWallInsertion(nodes, {
+      levelId: LEVEL_ID,
+      start: [5, -2],
+      end: [5, 2],
+      joinRadius: 0.05,
+    })
+    if (!result.ok) throw new Error('expected a plan')
+    return result.plan.changes.create
+      .map(({ node }) => node as WallNode)
+      .filter((wall) => wall.start[1] === 0 && wall.end[1] === 0)
+      .sort((a, b) => a.start[0] - b.start[0])
+  }
+
+  test('a crossing wall splits the top into one continuous line, not a sawtooth', () => {
+    const host = WallNode.parse({
+      parentId: LEVEL_ID,
+      start: [0, 0],
+      end: [10, 0],
+      height: 3,
+      endHeightOffset: -2,
+    })
+    const [first, second] = hostPieces(nodeMap([host]))
+    expect(first).toMatchObject({ start: [0, 0], end: [5, 0], height: 3 })
+    expect(first!.endHeightOffset).toBeCloseTo(-1)
+    expect(second).toMatchObject({ start: [5, 0], end: [10, 0] })
+    expect(second!.height).toBeCloseTo(2)
+    expect(second!.endHeightOffset).toBeCloseTo(-1)
+  })
+
+  test('a storey-bound wall keeps its start on the storey; later pieces take explicit heights', () => {
+    const level = LevelNode.parse({ id: LEVEL_ID, height: 3 })
+    const host = WallNode.parse({
+      parentId: LEVEL_ID,
+      start: [0, 0],
+      end: [10, 0],
+      endHeightOffset: 1,
+    })
+    const [first, second] = hostPieces(nodeMap([level, host]))
+    expect(first!.height).toBeUndefined()
+    expect(first!.endHeightOffset).toBeCloseTo(0.5)
+    expect(second!.height).toBeCloseTo(3.5)
+    expect(second!.endHeightOffset).toBeCloseTo(0.5)
   })
 })
 
@@ -989,6 +1041,34 @@ describe('planJoinOpenWallEnd', () => {
     ).toEqual({ create: [], delete: [], update })
   })
 
+  test('equal-distance drop rejoin preserves spatial-grid traversal order regardless of record insertion order', () => {
+    const moving = wall('wall_moving', [0, -2], [0, -0.2])
+    const right = wall('wall_right', [0.1, 0], [2, 0])
+    const left = wall('wall_left', [-2, 0], [-0.1, 0])
+    // Insert right neighbor before left neighbor; grid cell (-1, 0) precedes (0, 0).
+    const nodes = nodeMap([moving, right, left])
+    const movedDraft = { ...nodes, [moving.id]: { ...moving, end: [0, 0] as [number, number] } }
+    const single = wallEndJoinCandidate(movedDraft, LEVEL_ID, moving.id, 'end')
+    const full = wallEndJoinCandidates(movedDraft, LEVEL_ID).find(
+      (entry) => entry.wallId === moving.id && entry.end === 'end',
+    )
+    expect(single).toEqual(full)
+    expect(single?.candidate?.wallId).toBe(left.id)
+
+    const patch = planWallEndRejoins(nodes, [moving.id], 0.15, {
+      create: [],
+      delete: [],
+      update: [{ id: moving.id, data: { start: [0, -2], end: [0, 0] } }],
+    })
+    expect(patch.create).toEqual([])
+    expect(patch.delete).toEqual([])
+    expect(patch.update).toContainEqual({ id: left.id, data: { end: [0, 0] } })
+    expect(patch.update.some((entry) => entry.id === right.id)).toBe(false)
+    const after = apply(nodes, patch)
+    expect((after[left.id] as WallNode).end).toEqual([0, 0])
+    expect((after[right.id] as WallNode).start).toEqual([0.1, 0])
+  })
+
   test('refuses stale endpoints and cross-level repair targets', () => {
     const source = wall('wall_source', [0, 0], [2, 0])
     const target = wall('wall_target', [2.05, 0], [4, 0])
@@ -1029,5 +1109,51 @@ describe('planJoinOpenWallEnd', () => {
     expect(
       checkOpeningWithinWall(after[door.id] as ReturnType<typeof DoorNode.parse>, repaired, 3),
     ).toEqual([])
+  })
+})
+
+describe('a wall started in a corner block', () => {
+  // Two 0.18 walls turn a corner at the origin.
+  const across = WallNode.parse({
+    id: 'wall_across',
+    parentId: LEVEL_ID,
+    start: [-3, 0],
+    end: [0, 0],
+    thickness: 0.18,
+  })
+  const down = WallNode.parse({
+    id: 'wall_down',
+    parentId: LEVEL_ID,
+    start: [0, 0],
+    end: [0, 3],
+    thickness: 0.18,
+  })
+
+  test('joins the corner instead of splitting a stub off the wall', () => {
+    // 8 cm short of the corner, inside the other wall's body.
+    const result = planWallInsertion(nodeMap([across, down]), {
+      levelId: LEVEL_ID,
+      start: [-0.08, 0],
+      end: [3, 0],
+      joinRadius: 0.05,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.plan.resolvedStart).toEqual([0, 0])
+    expect(result.plan.changes.delete).toEqual([])
+    expect(result.plan.insertedWalls).toHaveLength(1)
+  })
+
+  test('past the corner block it still T-joins the wall', () => {
+    const result = planWallInsertion(nodeMap([across, down]), {
+      levelId: LEVEL_ID,
+      start: [-0.5, 0],
+      end: [-0.5, -2],
+      joinRadius: 0.05,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.plan.resolvedStart).toEqual([-0.5, 0])
+    expect(result.plan.changes.delete).toEqual(['wall_across'])
   })
 })

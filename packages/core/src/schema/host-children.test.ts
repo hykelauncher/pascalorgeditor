@@ -8,6 +8,7 @@ import {
   enableCompiledNodeParsers,
   parseNode,
 } from './compiled-node-parsers'
+import { isElementNode } from './element-classes'
 import { ColumnNode } from './nodes/column'
 import { AnyNode } from './types'
 
@@ -38,10 +39,19 @@ test('frozen pre-slice corpus covers every kind predating separators', () => {
   expect(baseline.map((n) => n.type).sort()).toEqual(
     NODE_KINDS.filter(
       (kind) =>
+        !isElementNode({ type: kind }) &&
+        kind !== 'element-type' &&
         kind !== 'separator' &&
         kind !== 'floor-opening' &&
         kind !== 'fence-gate' &&
-        kind !== 'fence-opening',
+        kind !== 'fence-opening' &&
+        kind !== 'beam' &&
+        kind !== 'hedge' &&
+        kind !== 'planting' &&
+        kind !== 'tree' &&
+        kind !== 'lawn' &&
+        kind !== 'rock' &&
+        kind !== 'robot',
     ).sort(),
   )
 })
@@ -53,7 +63,11 @@ test.each(baseline)(
       saved.type === 'zone'
         ? { ...expected, boundarySeparatorIds: [], holes: [] }
         : saved.type === 'door' || saved.type === 'window'
-          ? { ...expected, floorThresholdVersion: 1 }
+          ? {
+              ...expected,
+              floorThresholdVersion: 1,
+              ...(saved.type === 'door' ? { panicBarStyle: 'crossbar', panicBarRods: false } : {}),
+            }
           : saved.type === 'fence'
             ? {
                 ...expected,

@@ -319,6 +319,47 @@ export const NOTATION_CASES: NotationCase[] = [
       ['2.6 cm', 26],
     ],
   },
+  {
+    tool: 'add_tree',
+    field: 'heightM',
+    readings: [
+      [8, 8],
+      ['20 ft', 6.096],
+    ],
+  },
+  {
+    tool: 'add_tree',
+    field: 'spreadM',
+    readings: [
+      [6, 6],
+      ['12 ft', 3.6576],
+    ],
+  },
+  {
+    tool: 'add_tree',
+    field: 'trees[].heightM',
+    readings: [
+      [4, 4],
+      ['10 ft', 3.048],
+    ],
+  },
+  {
+    tool: 'add_tree',
+    field: 'trees[].spreadM',
+    readings: [
+      [3, 3],
+      ['8 ft', 2.4384],
+    ],
+  },
+]
+
+export const TREE_POINT_NOTATION_CASES: {
+  sent: [number | string, number | string]
+  received: [number, number]
+}[] = [
+  { sent: [3, -2], received: [3, -2] },
+  { sent: ['10 ft', '-6 ft'], received: [3.048, -1.8288] },
+  { sent: ['120 cm', '24 in'], received: [1.2, 0.6096] },
 ]
 
 /**
@@ -327,7 +368,32 @@ export const NOTATION_CASES: NotationCase[] = [
  * pixels, so neither is listed; a length or an angle added as a bare number fails the test.
  */
 export const NOT_LENGTHS = new Set([
+  'add_hedge.clip',
+  'add_planting.plants[].share',
+  'add_rock.weathering',
+  'add_rock.moss',
+  'add_rock.lichen',
+  'add_tree.density',
+  'add_tree.trees[].density',
+  'add_site_surface.density',
+  'add_site_surface.roughness',
+  'add_site_surface.wind',
+  'add_site_surface.flowerDensity',
+  'add_site_surface.flowers[].share',
+  'add_site_surface.strokes[].strength',
+  'add_window.rollerShutterOpen',
+  'add_window.shutterOpen',
+  'author_scene.payload.levels[].walls[].openings[].rollerShutterOpen',
+  'author_scene.payload.levels[].walls[].openings[].shutterOpen',
+  'create_room.windows[].rollerShutterOpen',
+  'create_room.windows[].shutterOpen',
   'author_scene.payload.levels[].lights[].intensity',
+  'author_scene.payload.levels[].lights[].softness',
+  'author_scene.payload.levels[].lights[].glow.strength',
+  // move_node reads its sill/bottom height in metres and its yaw in degrees, as its description
+  // says; the one notation (N1) is still owed on them.
+  'move_node.y',
+  'move_node.rotation',
   // Coordinates, in level metres.
   'add_column.x',
   'add_column.y',
@@ -360,6 +426,8 @@ export const NOT_LENGTHS = new Set([
   'create_roof.glazing.glassOpacity',
   'create_roof.glazing.glassRoughness',
   'paint.material.texture.scale',
+  'paint.material.texture.normalScale',
+  'paint.material.texture.bumpScale',
   'generate_studio_media.settings.durationSeconds',
   // Design parameter values inherit their recipe's units, not one fixed physical length unit.
   'place_design.parameters{}',

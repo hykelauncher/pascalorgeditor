@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
   type AnyNode,
+  SceneMaterial,
   sceneRegistry,
+  toSceneMaterialRef,
   useScene,
   WallFaceScript,
   type WallNode,
@@ -287,7 +289,7 @@ describe('wall paint roles', () => {
     expect(nodes()[wall.id].slots?.a).toBeUndefined()
     expect(nodes()[wall.id].faceRegions).toBeUndefined()
     expect(nodes().zone_room.wallOverrides).toEqual([
-      { wallId: wall.id, face: 'a', finish: 'library:concrete-drywall' },
+      { wallId: wall.id, face: 'a', finish: 'library:preset-seattlegrey' },
     ])
     expect(nodes().zone_room.wallMaterial).toBe('library:new-room')
     expect(
@@ -298,6 +300,27 @@ describe('wall paint roles', () => {
         materialPreset: 'x',
       }),
     ).toEqual({})
+  })
+
+  test("reads a room finish from the scene and palette it is handed, not the editor's", () => {
+    const handed = SceneMaterial.parse({
+      id: 'mat_wall_handed',
+      name: 'Handed',
+      material: { properties: { color: '#ff0000' } },
+    })
+    useScene.setState({
+      nodes: scene(baseWall, [room]),
+      materials: { [handed.id]: { ...handed, material: { properties: { color: '#0000ff' } } } },
+    } as never)
+    const branch = ZoneNode.parse({ ...room, wallMaterial: toSceneMaterialRef(handed.id) })
+    expect(
+      wallPaint.getEffectiveMaterial?.({
+        materials: { [handed.id]: handed },
+        node: baseWall,
+        role: wallRoomFinishRole(branch.id),
+        nodes: scene(baseWall, [branch]),
+      })?.material?.properties?.color,
+    ).toBe('#ff0000')
   })
 
   test('a face its script builds refuses the commit; the other face takes it', () => {

@@ -1,10 +1,13 @@
 'use client'
 
+import { usePascalI18n } from '@pascal-app/core'
+import { useEffect, useState } from 'react'
 import type { AnyNode, ParamField } from '@pascal-app/core'
 import { SegmentedControl } from '../controls/segmented-control'
 import { SliderControl } from '../controls/slider-control'
 import { ToggleControl } from '../controls/toggle-control'
-import { precisionForStep, prettifyEnumValue, prettifyKey } from './parametric-field-utils'
+import { inspectorFieldDescriptor, inspectorOptionDescriptor } from '../../../i18n/node-messages'
+import { precisionForStep } from './parametric-field-utils'
 
 interface ParametricFieldControlProps {
   field: ParamField<AnyNode>
@@ -12,6 +15,8 @@ interface ParametricFieldControlProps {
   mixed?: boolean
   onChange: (patch: Partial<AnyNode>) => void
   onCommit?: (patch: Partial<AnyNode>) => void
+  /** A slider gesture or typed value was abandoned; the caller drops its preview. */
+  onCancel?: () => void
 }
 
 export function ParametricFieldControl({
@@ -20,20 +25,37 @@ export function ParametricFieldControl({
   mixed = false,
   onChange,
   onCommit,
+  onCancel,
 }: ParametricFieldControlProps) {
+  const i18n = usePascalI18n()
   const key = String(field.key)
+
+  if (field.overridden && field.resetOverride) {
+    const { overridden: _overridden, resetOverride, ...plain } = field
+    return (
+      <div className="flex items-center">
+        <div className="min-w-0 flex-1">
+          <ParametricFieldControl field={plain as ParamField<AnyNode>} value={value} mixed={mixed} onChange={onChange} onCommit={onCommit} onCancel={onCancel} />
+        </div>
+        <button type="button" className="mr-3 rounded-full px-2 text-xs" onClick={resetOverride}
+          title={i18n._({ id: 'editor.panels.resetParameter', message: 'Reset to type value' })}
+          aria-label={i18n._({ id: 'editor.panels.resetParameter', message: 'Reset to type value' })}>●</button>
+      </div>
+    )
+  }
 
   switch (field.kind) {
     case 'number': {
-      const num = typeof value === 'number' ? value : 0
+      const num = typeof value === 'number' ? value : (field.default ?? 0)
       const step = field.step ?? 0.01
       const precision = precisionForStep(step)
       return (
         <SliderControl
-          label={prettifyKey(key)}
+          label={i18n._(inspectorFieldDescriptor(key))}
           max={field.max}
           min={field.min}
           mixed={mixed}
+          onCancel={onCancel}
           onChange={(next) => onChange({ [key]: next } as Partial<AnyNode>)}
           onCommit={onCommit ? (next) => onCommit({ [key]: next } as Partial<AnyNode>) : undefined}
           precision={precision}
@@ -50,7 +72,7 @@ export function ParametricFieldControl({
       return (
         <ToggleControl
           checked={checked}
-          label={prettifyKey(key)}
+          label={i18n._(inspectorFieldDescriptor(key))}
           mixed={mixed}
           onChange={(next) => {
             const patch = { [key]: next } as Partial<AnyNode>
@@ -73,14 +95,14 @@ export function ParametricFieldControl({
           <SegmentedControl
             mixed={mixed}
             onChange={apply}
-            options={field.options.map((opt) => ({ label: prettifyEnumValue(opt), value: opt }))}
+            options={field.options.map((opt) => ({ label: i18n._(inspectorOptionDescriptor(opt)), value: opt }))}
             value={str}
           />
         )
       }
       return (
         <div className="flex items-center justify-between px-3 py-2">
-          <span className="text-foreground/80 text-xs">{prettifyKey(key)}</span>
+          <span className="text-foreground/80 text-xs">{i18n._(inspectorFieldDescriptor(key))}</span>
           <select
             className="rounded-md border border-border/50 bg-black/4 dark:bg-[#2C2C2E] px-2 py-1 text-foreground text-xs focus:outline-none focus:ring-1 focus:ring-foreground/30"
             onChange={(e) => apply(e.target.value)}
@@ -88,16 +110,44 @@ export function ParametricFieldControl({
           >
             {mixed && (
               <option disabled value="">
-                Mixed
+                {i18n._({ id: 'editor.panels.parametricFieldControl.mixed', message: 'Mixed' })}
               </option>
             )}
             {field.options.map((opt) => (
               <option key={opt} value={opt}>
-                {prettifyEnumValue(opt)}
+                {i18n._(inspectorOptionDescriptor(opt))}
               </option>
             ))}
           </select>
         </div>
+      )
+    }
+
+    case 'text': {
+      const label = i18n._(inspectorFieldDescriptor(key))
+      const text = mixed
+        ? i18n._({ id: 'editor.panels.mixed', message: 'Mixed' })
+        : typeof value === 'string'
+          ? value
+          : ''
+      if (field.readOnly) {
+        return (
+          <div className="flex items-center justify-between gap-2 px-3 py-2">
+            <span className="text-foreground/80 text-xs">{label}</span>
+            <span className="truncate text-foreground text-xs">{text}</span>
+          </div>
+        )
+      }
+      return (
+        <TextFieldInput
+          label={label}
+          onSubmit={(next) => {
+            const patch = { [key]: next } as Partial<AnyNode>
+            onChange(patch)
+            onCommit?.(patch)
+          }}
+          value={text}
+        />
       )
     }
 
@@ -110,7 +160,7 @@ export function ParametricFieldControl({
       }
       return (
         <div className="flex items-center justify-between px-3 py-2">
-          <span className="text-foreground/80 text-xs">{prettifyKey(key)}</span>
+          <span className="text-foreground/80 text-xs">{i18n._(inspectorFieldDescriptor(key))}</span>
           <div className="flex items-center gap-2">
             <input
               className="h-6 w-8 cursor-pointer rounded border border-border/50 bg-transparent"
@@ -122,7 +172,7 @@ export function ParametricFieldControl({
               className="w-20 rounded-md border border-border/50 bg-black/4 dark:bg-[#2C2C2E] px-2 py-1 text-foreground text-xs focus:outline-none focus:ring-1 focus:ring-foreground/30"
               onChange={(e) => apply(e.target.value)}
               type="text"
-              value={mixed ? 'Mixed' : str}
+              value={mixed ? i18n._({ id: 'editor.panels.mixed', message: 'Mixed' }) : str}
             />
           </div>
         </div>
@@ -170,4 +220,38 @@ export function ParametricFieldControl({
     default:
       return null
   }
+}
+
+// Edits locally and submits once on Enter or blur, so one rename is one commit.
+function TextFieldInput({
+  label,
+  onSubmit,
+  value,
+}: {
+  label: string
+  onSubmit: (next: string) => void
+  value: string
+}) {
+  const [draft, setDraft] = useState(value)
+  useEffect(() => setDraft(value), [value])
+  const submit = () => {
+    if (draft !== value) onSubmit(draft)
+  }
+  return (
+    <div className="flex items-center justify-between gap-2 px-3 py-2">
+      <span className="text-foreground/80 text-xs">{label}</span>
+      <input
+        aria-label={label}
+        className="w-36 rounded-md border border-border/50 bg-black/4 dark:bg-[#2C2C2E] px-2 py-1 text-foreground text-xs focus:outline-none focus:ring-1 focus:ring-foreground/30"
+        onBlur={submit}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.currentTarget.blur()
+          if (e.key === 'Escape') setDraft(value)
+        }}
+        type="text"
+        value={draft}
+      />
+    </div>
+  )
 }

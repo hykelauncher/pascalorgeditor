@@ -155,6 +155,7 @@ export {
   EXPLODED_GAP,
   findLevelAboveId,
   findLevelBelowId,
+  getAuthoredLevelElevations,
   getCeilingClampBound,
   getCeilingMinHeight,
   getCoveringSlabUndersideAt,
@@ -165,9 +166,11 @@ export {
   getStoredLevelHeight,
   getWallPlaneTop,
   getWallTop,
+  getWallTopOver,
   isLevelBelowGrade,
   type LevelElevation,
   levelFloorWorldY,
+  levelPlaneWorldY,
 } from './storey'
 export {
   canHostSurfaceChild,

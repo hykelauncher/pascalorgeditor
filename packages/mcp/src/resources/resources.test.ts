@@ -10,7 +10,7 @@ import { SceneBridge } from '../bridge/scene-bridge'
 import { createPascalMcpServer } from '../server'
 import { InMemorySceneStore } from '../tools/scene-lifecycle/test-utils'
 import { registerAgentGuide } from './agent-guide'
-import { registerCatalogItems } from './catalog-items'
+import { CATALOG_RESOURCE_LIMIT, registerCatalogItems } from './catalog-items'
 import { registerConstraints } from './constraints'
 import { registerSceneCurrent } from './scene-current'
 import { registerSceneSummary } from './scene-summary'
@@ -200,6 +200,31 @@ describe('pascal://catalog/items', () => {
       await pair.close()
     }
   })
+
+  test('lists a library kept elsewhere by its first items and its size, never whole', async () => {
+    const asked: unknown[] = []
+    const pair = await spinUp((server, bridge) =>
+      registerCatalogItems(server, bridge as never, {
+        search: async (query) => {
+          asked.push(query)
+          return {
+            items: [{ id: 'palm', name: 'Palm', category: 'plants', thumbnail: '', src: '' }],
+            total: 115_000,
+          }
+        },
+        byId: async () => [],
+      }),
+    )
+    try {
+      const res = await pair.client.readResource({ uri: 'pascal://catalog/items' })
+      const parsed = JSON.parse((res.contents[0] as { text?: string }).text ?? '{}')
+      expect(asked).toEqual([{ limit: CATALOG_RESOURCE_LIMIT }])
+      expect(parsed).toMatchObject({ status: 'ok', items: [{ id: 'palm' }], total: 115_000 })
+      expect(parsed.note).toContain('search_assets finds any of them')
+    } finally {
+      await pair.close()
+    }
+  })
 })
 
 describe('pascal://agent-guide', () => {
@@ -234,11 +259,33 @@ describe('pascal://agent-guide', () => {
     'editor_tab_hidden',
     'editor_tab_required',
     'invalid_input',
+    'ambiguous_site',
+    'building_not_found',
+    'building_site_mismatch',
+    'lawn_empty',
+    'lawn_material_unsupported',
+    'lawn_outline_required',
+    'lawn_target_conflict',
+    'lawn_terrain_budget',
+    'lawn_transform_unsupported',
+    'lawn_work_budget',
+    'no_site',
+    'rock_budget_exceeded',
+    'rock_outline_invalid',
     'roof_exists',
     // verify_scene's issue type, which names move_roofs_to_roof_level
     'roof_mixed_in_storey',
     'room_named_by_person',
     'scene_wipe_blocked',
+    'steps_too_tall',
+    'surface_degenerate',
+    'tree_inside_building',
+    'tree_transform_unsupported',
+    // add_tree reports these non-blocking crown conflicts.
+    'tree_crown_over_roof',
+    'tree_crown_crosses_lot',
+    'unknown_wall_type',
+    'view_unavailable',
   ]
   // Hosted-only tools: the hosted server registers them beside the package's.
   const HOSTED_ONLY_TOOLS = [

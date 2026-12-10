@@ -1427,3 +1427,54 @@ describe('R3F 9.8.2 pointer-event differential', () => {
     )
   })
 })
+
+test('a section removes near hits before object deduplication so the far face receives pointer events', async () => {
+  const { ClippingGroup } = await import('three/webgpu')
+  const { SectionGroup } = await import('../components/viewer/section-group')
+  const f = await fixture(createPascalPointerEvents)
+  const previous = useViewer.getState()
+  cleanups.push(() => useViewer.setState(previous, true))
+  useViewer.setState({
+    sectionEnabled: true,
+    sectionAxis: 'z',
+    sectionPosition: 0,
+    sectionFlipped: false,
+    walkthroughMode: false,
+  })
+  const picked: number[] = []
+  const mesh = f.mesh('two-surfaces', [1, 2], ['onPointerMove'], (_, event) =>
+    picked.push(event.point.z),
+  )
+  // Mount the production scope (it records which objects belong to the model).
+  await act(async () => f.root.render(createElement(SectionGroup, { name: 'cut' })))
+  try {
+    const group = f.state.scene.getObjectByName('cut') as InstanceType<typeof ClippingGroup>
+    group.add(mesh)
+    mesh.raycast = markPureRaycast((_ray, hits) => {
+      for (const z of [1, -1])
+        hits.push({ object: mesh, distance: 10 - z, point: new THREE.Vector3(0, 0, z) })
+    })
+    f.send('onPointerMove')
+    expect(picked).toEqual([-1])
+  } finally {
+    await act(async () => f.root.render(null))
+  }
+})
+
+test('addressed batch hover leaves each slot and removes the stored key after metadata mutation', async () => {
+  const f = await fixture(createPascalPointerEvents)
+  const mesh = f.mesh('addressed-batch')
+  let slot = 3
+  mesh.userData.subIds = { 3: 'element_set#three', 7: 'element_set#seven' }
+  mesh.raycast = (_ray, hits) => {
+    hits.push({ object: mesh, distance: 1, point: new THREE.Vector3(), batchId: slot })
+  }
+  f.send('onPointerMove')
+  expect(f.store.getState().internal.hovered.size).toBe(1)
+  slot = 7
+  f.send('onPointerMove', 51)
+  expect(f.store.getState().internal.hovered.size).toBe(1)
+  delete mesh.userData.subIds[7]
+  f.send('onPointerLeave')
+  expect(f.store.getState().internal.hovered.size).toBe(0)
+})

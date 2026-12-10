@@ -12,8 +12,8 @@ import {
   setKeyLightDirectionOverride,
   setProceduralEmission,
   setSlotDefaultOverrides,
-  siteSurfaces,
   temporarilyHideNodeTypes,
+  temporarilyHideSiteSurfaces,
   temporarilyWithoutAmbiance,
   useSceneAtmosphere,
   useViewer,
@@ -47,8 +47,9 @@ const THUMBNAIL_BACKDROP = { inner: '#FAFAFA', outer: '#E4E4E4' }
 const THUMBNAIL_SHADOW_CATCHER_OPACITY = 0.7
 /** Soft shade hugging the ground-floor walls so the building never floats. */
 const THUMBNAIL_WALL_CONTACT = { opacity: 0.5, spreadM: 0.9 }
-/** Unpainted walls render as smooth plaster rather than the screw-dotted
- *  prepared-drywall default, which reads as unfinished at card size. */
+/** A roof's unpainted trim and gable bands render as smooth plaster rather
+ *  than the screw-dotted prepared-drywall default, which reads as unfinished
+ *  at card size. Unpainted walls already wear the interior paint. */
 const THUMBNAIL_SLOT_DEFAULT_OVERRIDES = {
   'library:concrete-drywall': 'library:concrete-plaster',
 } as const
@@ -238,6 +239,7 @@ export function BakeThumbnail({
       // catcher keeps cast shadows, the wall shade keeps contact. Items the
       // framing leaves out are hidden so what's framed is what's shown.
       const hidden: Object3D[] = []
+      let restoreSiteSurfaces: (() => void) | undefined
       const added: Mesh[] = []
 
       try {
@@ -278,10 +280,10 @@ export function BakeThumbnail({
           Math.cos(keyAzimuth) * Math.cos(keyElevation),
         ])
 
-        for (const object of [
-          ...siteSurfaces(),
-          ...framing.detachedItemIds.flatMap((id) => sceneRegistry.nodes.get(id) ?? []),
-        ]) {
+        restoreSiteSurfaces = temporarilyHideSiteSurfaces()
+        for (const object of framing.detachedItemIds.flatMap(
+          (id) => sceneRegistry.nodes.get(id) ?? [],
+        )) {
           if (!object.visible) continue
           object.visible = false
           hidden.push(object)
@@ -377,6 +379,7 @@ export function BakeThumbnail({
         setKeyLightDirectionOverride(null)
         for (const mesh of added) disposeMesh(mesh)
         for (const object of hidden) object.visible = true
+        restoreSiteSurfaces?.()
         for (const [material, intensity] of emission)
           (material as Material & { emissiveIntensity: number }).emissiveIntensity = intensity
         for (const { object, position, rotation } of transforms) {

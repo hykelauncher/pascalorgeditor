@@ -1,7 +1,9 @@
 import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { sceneRegistry, useScene } from '@pascal-app/core'
+import { sceneRegistry, useLiveNodeOverrides, useScene } from '@pascal-app/core'
 import * as viewerExports from '@pascal-app/viewer'
-import { SCENE_LAYER, useViewer } from '@pascal-app/viewer'
+import { notifyUserEditCommitted, SCENE_LAYER, useViewer } from '@pascal-app/viewer'
+import { act, create } from '@react-three/test-renderer'
+import { createElement } from 'react'
 import {
   BufferGeometry,
   Float32BufferAttribute,
@@ -11,12 +13,14 @@ import {
   Object3D,
 } from 'three'
 import { revealAllBatchedHolds } from '../shared/node-batch/candidates'
+import { setWallMaterialsResolver } from './materials-resolver'
 import {
   collectTintedWalls,
   collectWallBatchCandidates,
   holdBatchedWallsAfterCapture,
   revealBatchedWallsForCapture,
   runBatchFrame,
+  WallBatchSystem,
 } from './wall-batch-system'
 
 let nowMs = 0
@@ -92,6 +96,7 @@ function setupBatchedLevel(count = 8) {
 
   const batch = root.children.find((child) => child.name === 'wall-batch') as Mesh | undefined
   if (!batch) throw new Error('wall batch expected')
+  expect(batch.userData.shadowBoundsSource).toBe(false)
   return { batch, root, runFrame, walls }
 }
 
@@ -265,6 +270,29 @@ test('merged wall batches are stripped from GLB exports', () => {
   expect(batch.userData.pascalExport).toBe('strip')
 })
 
+test('a host resolver swap re-sews a batched level from the new materials', () => {
+  const { batch, root, walls } = setupBatchedLevel()
+  const restyled = new MeshBasicMaterial()
+  try {
+    // The swap re-renders each wall's cutout with the new set; the merged mesh
+    // still holds the old one until the level is sewn again.
+    setWallMaterialsResolver(viewerExports.getMaterialsForWall)
+    for (const wall of walls) wall.material = [restyled]
+    nowMs = 200
+    runFrame()
+    nowMs = 381
+    runFrame()
+
+    const sewn = root.children.find((child) => child.name === 'wall-batch') as Mesh | undefined
+    expect(sewn).toBeDefined()
+    expect(sewn).not.toBe(batch)
+    expect([sewn!.material].flat()).toContain(restyled)
+  } finally {
+    setWallMaterialsResolver(null)
+    restyled.dispose()
+  }
+})
+
 test('wall batches keep waiting for pending neighbours even after the dirty census is clean', () => {
   const { root, walls } = setupBatchedLevel()
   let pending = 1
@@ -286,6 +314,34 @@ test('wall batches keep waiting for pending neighbours even after the dirty cens
     expect(walls.every((wall) => !wall.layers.isEnabled(SCENE_LAYER))).toBe(true)
   } finally {
     queue.mockRestore()
+  }
+})
+
+test('wall batches retain the drag quiet window and rejoin after an isolated user commit', () => {
+  const { root, walls } = setupBatchedLevel()
+  useLiveNodeOverrides.getState().set('wall_0', { height: 4 } as never)
+  try {
+    useViewer.setState({ wallMode: 'down' })
+    runFrame()
+    useViewer.setState({ wallMode: 'up' })
+    runFrame()
+    nowMs += 16
+    runFrame()
+    expect(walls.every((wall) => wall.layers.isEnabled(SCENE_LAYER))).toBe(true)
+    useLiveNodeOverrides.getState().clearAll()
+    useScene.getState().dirtyNodes.clear()
+    nowMs += 2000
+    notifyUserEditCommitted()
+    nowMs += 181
+    notifyUserEditCommitted()
+    nowMs += 16
+    runFrame()
+    nowMs += 16
+    runFrame()
+    expect(root.children.some((child) => child.name === 'wall-batch')).toBe(true)
+    expect(walls.every((wall) => !wall.layers.isEnabled(SCENE_LAYER))).toBe(true)
+  } finally {
+    useLiveNodeOverrides.getState().clearAll()
   }
 })
 
@@ -362,5 +418,76 @@ test('batched walls whose reverse play begins draw themselves again, and the lev
     expect(walls[1]!.layers.isEnabled(SCENE_LAYER)).toBe(true)
   } finally {
     revealing.mockRestore()
+  }
+})
+
+test('family activation hands walls back before the next viewport draw', async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { location: { search: '' } },
+  })
+  useViewer.setState({ xrayFamily: null, walkthroughMode: false })
+  const { root, batch, walls } = setupBatchedLevel()
+  const renderer = await create(createElement(WallBatchSystem))
+  try {
+    expect(batch.parent).toBe(root)
+    await act(async () => useViewer.getState().setXrayFamily('items'))
+    expect(batch.parent).toBeNull()
+    expect(walls.every((wall) => wall.layers.isEnabled(SCENE_LAYER))).toBe(true)
+    await act(async () => useViewer.getState().setXrayFamily(null))
+    runFrame()
+    nowMs += 181
+    runFrame()
+    expect(root.children.some((object) => object.name === 'wall-batch')).toBe(true)
+  } finally {
+    await renderer.unmount()
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
+
+test('deferred dirty walls whose rebuild changes nothing stay batched and do not re-merge the floor', () => {
+  const { batch, root, walls } = setupBatchedLevel(10)
+  let rebuilt: string[] = []
+  const drain = spyOn(viewerExports, 'drainRebuiltWalls').mockImplementation((into) => {
+    for (const id of rebuilt) into.add(id)
+    rebuilt = []
+  })
+  try {
+    // Nine deferred dirty walls (above the batch minimum) stay batched while pending rebuild.
+    const nine = walls.slice(0, 9).map((_, index) => `wall_${index}`)
+    useScene.setState({ dirtyNodes: new Set(nine) } as never)
+    nowMs = 300
+    runFrame()
+    expect(walls.some((wall) => wall.layers.isEnabled(SCENE_LAYER))).toBe(false)
+    // All nine rebuild but only wall_0 changed: only it leaves the batch; the floor batch stays.
+    useScene.setState({ dirtyNodes: new Set() } as never)
+    walls[0]!.position.set(1, 0, 0)
+    rebuilt = nine
+    nowMs = 320
+    runFrame()
+    const released = walls.map((wall) => wall.layers.isEnabled(SCENE_LAYER))
+    expect(released).toEqual(walls.map((_, i) => i === 0))
+    nowMs = 520
+    runFrame()
+    expect(root.children.find((child) => child.name === 'wall-batch')).toBe(batch)
+  } finally {
+    drain.mockRestore()
+  }
+})
+
+test('drained wall batches cancel the actual scheduled wake', () => {
+  setupBatchedLevel()
+  const timer = setTimeout(() => {}, 10_000)
+  wakeRef.current = timer
+  const clear = spyOn(globalThis, 'clearTimeout')
+  try {
+    runFrame()
+    expect(clear).toHaveBeenCalledWith(timer)
+    expect(wakeRef.current).toBeNull()
+  } finally {
+    clear.mockRestore()
+    clearTimeout(timer)
   }
 })

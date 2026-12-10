@@ -11,9 +11,11 @@ import {
   resolveMaterialRef,
   type WallMaterialOverride,
   type WallMaterials,
+  type WallUnderpinningPalette,
 } from '@pascal-app/viewer'
 import type { Material } from 'three'
 import { MeshLambertNodeMaterial, MeshStandardNodeMaterial } from 'three/webgpu'
+import { createRailingWallMaterials } from './railing-wall-materials'
 
 export function createCurtainWallMaterials(
   wall: WallNode,
@@ -75,11 +77,15 @@ export function getCurtainAwareWallMaterials(
   sceneTheme?: string,
   materials?: Record<SceneMaterialId, SceneMaterial>,
   finishRefs: readonly string[] = [],
+  underpinning?: WallUnderpinningPalette,
 ): WallMaterials {
-  const override =
-    textures && wall.wallType === 'curtain'
+  const override = !textures
+    ? undefined
+    : wall.wallType === 'curtain'
       ? createCurtainWallMaterials(wall, shading, materials)
-      : undefined
+      : wall.wallType === 'railing'
+        ? createRailingWallMaterials(wall, shading, materials)
+        : undefined
   return getMaterialsForWall(
     wall,
     shading,
@@ -89,5 +95,6 @@ export function getCurtainAwareWallMaterials(
     materials,
     finishRefs,
     override,
+    underpinning,
   )
 }

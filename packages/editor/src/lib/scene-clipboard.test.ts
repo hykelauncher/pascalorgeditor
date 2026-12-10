@@ -14,11 +14,13 @@ import {
   ItemNode,
   LevelNode,
   MeasurementNode,
+  nodeRegistry,
   RoofNode,
   RoofSegmentNode,
   SceneMaterial,
   type SceneMaterialId,
   SlabNode,
+  StructuralGridNode,
   useScene,
   WallNode,
   WindowNode,
@@ -558,6 +560,57 @@ describe('scene clipboard', () => {
     expect(alone?.corner).toBeUndefined()
   })
 
+  test('pasting into another building level drops foreign grid display ids and freezes column bindings', () => {
+    const restore = nodeRegistry._snapshot()
+    try {
+      nodeRegistry._register({
+        kind: 'structural-grid',
+        schemaVersion: 2,
+        schema: StructuralGridNode,
+        defaults: () => ({}),
+        category: 'structure',
+        capabilities: { duplicable: true },
+        floorplanScope: 'building',
+      })
+      const source = BuildingNode.parse({ id: 'building_copy_source' })
+      const target = BuildingNode.parse({ id: 'building_copy_target' })
+      const sourceLevel = LevelNode.parse({ id: sourceLevelId, parentId: source.id })
+      const targetLevel = LevelNode.parse({ id: targetLevelId, parentId: target.id })
+      const axis = StructuralGridNode.parse({
+        id: 'structural-grid_copy',
+        parentId: source.id,
+        start: [0, 3],
+        end: [10, 3],
+        showOnLevels: [sourceLevel.id],
+      })
+      const col = ColumnNode.parse({
+        id: 'column_copy',
+        parentId: sourceLevel.id,
+        position: [2, 0, 3],
+        planBinding: { primary: { target: axis.id, offset: 0 }, along: 2 },
+      })
+      useScene.setState({
+        nodes: Object.fromEntries(
+          [source, target, sourceLevel, targetLevel, axis, col].map((node) => [node.id, node]),
+        ),
+        rootNodeIds: [source.id, target.id],
+      })
+      expect(copySelectedNodesToEditorClipboard([axis.id])).toBe(true)
+      const pastedGridId = pasteEditorClipboardToLevel(targetLevel.id)!.pastedIds[0]!
+      const pastedGrid = useScene.getState().nodes[pastedGridId] as StructuralGridNode
+      expect(pastedGrid.parentId).toBe(target.id)
+      expect(pastedGrid.showOnLevels).toBeUndefined()
+      expect(copySelectedNodesToEditorClipboard([col.id])).toBe(true)
+      const pastedColumnId = pasteEditorClipboardToLevel(targetLevel.id)!.pastedIds[0]!
+      const pastedColumn = useScene.getState().nodes[pastedColumnId] as ColumnNode
+      expect(pastedColumn.parentId).toBe(targetLevel.id)
+      expect(pastedColumn.planBinding).toBeUndefined()
+      expect(pastedColumn.position).toEqual(col.position)
+    } finally {
+      restore()
+    }
+  })
+
   test('a paste keeps collection membership on both sides in one undo step, or drops collections the scene lacks', () => {
     const collectionId = 'collection_clipboard-lighting' as CollectionId
     const lamp = ItemNode.parse({
@@ -744,58 +797,79 @@ describe('scene clipboard', () => {
     }
   })
 
-  test("a room copied to another project brings its floor script's artifacts", async () => {
-    let systemClipboardText = ''
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: {
-        readText: async () => systemClipboardText,
-        writeText: async (text: string) => {
-          systemClipboardText = text
+  const floorScript = {
+    kind: 'script',
+    script: 'e'.repeat(64),
+    artifact: 'f'.repeat(64),
+    inputs: 'key',
+    manifest: { bounds: { min: [0, 0, 0], max: [3, 0.01, 3] }, triangles: 2 },
+  } as const
+  const square: [number, number][] = [
+    [0, 0],
+    [3, 0],
+    [3, 3],
+    [0, 3],
+  ]
+  for (const [what, host] of [
+    [
+      "a room copied to another project brings its floor script's artifacts",
+      () =>
+        ZoneNode.parse({
+          id: 'zone_clipboard-floor-script',
+          parentId: sourceLevelId,
+          name: 'Hall',
+          polygon: square,
+          floor: { script: floorScript },
+        }),
+    ],
+    [
+      "a slab copied to another project brings its surface script's artifacts",
+      () =>
+        SlabNode.parse({
+          id: 'slab_clipboard-surface-script',
+          parentId: sourceLevelId,
+          name: 'Terrace',
+          polygon: square,
+          surfaceScript: floorScript,
+        }),
+    ],
+  ] as const) {
+    test(what, async () => {
+      let systemClipboardText = ''
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          readText: async () => systemClipboardText,
+          writeText: async (text: string) => {
+            systemClipboardText = text
+          },
         },
-      },
-    })
-    const room = ZoneNode.parse({
-      id: 'zone_clipboard-floor-script',
-      parentId: sourceLevelId,
-      name: 'Hall',
-      polygon: [
-        [0, 0],
-        [3, 0],
-        [3, 3],
-        [0, 3],
-      ],
-      floor: {
-        script: {
-          kind: 'script',
-          script: 'e'.repeat(64),
-          artifact: 'f'.repeat(64),
-          inputs: 'key',
-          manifest: { bounds: { min: [0, 0, 0], max: [3, 0.01, 3] }, triangles: 2 },
+      })
+      const node = host()
+      useScene.setState((state) => ({
+        nodes: {
+          ...state.nodes,
+          [sourceLevelId]: makeLevel(sourceLevelId, [node.id]),
+          [node.id]: node,
         },
-      },
+      }))
+      useViewer.getState().setProjectId('project_clipboard-source')
+      expect(copySelectedNodesToEditorClipboard([node.id])).toBe(true)
+      useViewer.getState().setProjectId('project_clipboard-target')
+      const copyFrom = mock(async (_projectId: string, _sha256s: string[]) => [] as string[])
+      const previousStore = getArtifactStore()
+      configureArtifactStore({ ...previousStore, copyFrom })
+      try {
+        await pasteSystemEditorClipboardToLevel(targetLevelId)
+        expect(new Set(copyFrom.mock.calls[0]![1])).toEqual(
+          new Set(['e'.repeat(64), 'f'.repeat(64)]),
+        )
+      } finally {
+        configureArtifactStore(previousStore)
+        useViewer.getState().setProjectId(null)
+      }
     })
-    useScene.setState((state) => ({
-      nodes: {
-        ...state.nodes,
-        [sourceLevelId]: makeLevel(sourceLevelId, [room.id]),
-        [room.id]: room,
-      },
-    }))
-    useViewer.getState().setProjectId('project_clipboard-source')
-    expect(copySelectedNodesToEditorClipboard([room.id])).toBe(true)
-    useViewer.getState().setProjectId('project_clipboard-target')
-    const copyFrom = mock(async (_projectId: string, _sha256s: string[]) => [] as string[])
-    const previousStore = getArtifactStore()
-    configureArtifactStore({ ...previousStore, copyFrom })
-    try {
-      await pasteSystemEditorClipboardToLevel(targetLevelId)
-      expect(new Set(copyFrom.mock.calls[0]![1])).toEqual(new Set(['e'.repeat(64), 'f'.repeat(64)]))
-    } finally {
-      configureArtifactStore(previousStore)
-      useViewer.getState().setProjectId(null)
-    }
-  })
+  }
 
   test('navigation during artifact copy does not paste into the next project', async () => {
     copyScriptedWindow()

@@ -1,6 +1,12 @@
 'use client'
 
-import { type AnyNodeId, type LevelNode, type UnitNode, useScene } from '@pascal-app/core'
+import {
+  type AnyNodeId,
+  type LevelNode,
+  type UnitNode,
+  usePascalI18n,
+  useScene,
+} from '@pascal-app/core'
 import { useViewer } from '@pascal-app/viewer'
 import {
   AppWindow,
@@ -13,6 +19,7 @@ import {
   Eye,
   EyeOff,
   FileJson,
+  Gauge,
   Grid3X3,
   Group,
   Hexagon,
@@ -23,8 +30,8 @@ import {
   Maximize2,
   Minimize2,
   Moon,
-  MousePointer2,
   Mountain,
+  MousePointer2,
   Package,
   PaintBucket,
   PencilLine,
@@ -39,6 +46,7 @@ import {
 } from 'lucide-react'
 import { useEffect } from 'react'
 import { addStoreyOnTop } from '../../../lib/add-storey'
+import { offerExteriorWallCopy } from '../level-wall-copy-prompt'
 import { getHistoryCommandState, runRedo, runUndo } from '../../../lib/history'
 import { restoreHouseLights, setHouseLights } from '../../../lib/house-lights'
 import { deleteLevelWithFallbackSelection } from '../../../lib/level-selection'
@@ -50,6 +58,7 @@ import useEditor from '../../../store/use-editor'
 import { useCommandPalette } from './index'
 
 export function EditorCommands() {
+  const i18n = usePascalI18n()
   const register = useCommandRegistry((s) => s.register)
   const { navigateTo, setInputValue, setOpen } = useCommandPalette()
 
@@ -211,6 +220,7 @@ export function EditorCommands() {
             if (!building) return
             const newLevel = addStoreyOnTop(building.id)
             useViewer.getState().setSelection({ levelId: newLevel.id })
+            offerExteriorWallCopy(newLevel.id)
           }),
       },
       {
@@ -291,7 +301,7 @@ export function EditorCommands() {
       {
         id: 'editor.viewer.wall-mode',
         label: 'Wall Mode',
-        group: 'Viewer Controls',
+        group: 'Viewer controls',
         icon: <Layers className="h-4 w-4" />,
         keywords: ['wall', 'cutaway', 'up', 'down', 'translucent', 'view'],
         badge: () => {
@@ -307,7 +317,7 @@ export function EditorCommands() {
           const mode = useViewer.getState().cameraMode
           return `Camera: Switch to ${mode === 'perspective' ? 'Orthographic' : 'Perspective'}`
         },
-        group: 'Viewer Controls',
+        group: 'Viewer controls',
         icon: <Video className="h-4 w-4" />,
         keywords: ['camera', 'ortho', 'perspective', '2d', '3d', 'view'],
         execute: () =>
@@ -317,20 +327,36 @@ export function EditorCommands() {
           }),
       },
       {
-        id: 'editor.viewer.shading-solid',
-        label: 'Switch to Solid',
-        group: 'Viewer Controls',
-        icon: <Box className="h-4 w-4" />,
-        keywords: ['solid', 'shading', 'render', 'mode', 'performance'],
-        execute: () => run(() => useViewer.getState().setShading('solid')),
+        id: 'editor.viewer.quality-auto',
+        label: i18n._({ id: 'editor.commands.qualityAuto', message: 'Quality: Auto' }),
+        group: 'Viewer controls',
+        icon: <Gauge className="h-4 w-4" />,
+        keywords: ['quality', 'auto', 'device', 'render'],
+        execute: () => run(() => useViewer.getState().setRenderQuality('auto')),
       },
       {
-        id: 'editor.viewer.shading-rendered',
-        label: 'Switch to Rendered',
-        group: 'Viewer Controls',
+        id: 'editor.viewer.quality-low',
+        label: i18n._({ id: 'editor.commands.qualityLow', message: 'Quality: Low' }),
+        group: 'Viewer controls',
+        icon: <Gauge className="h-4 w-4" />,
+        keywords: ['quality', 'low', 'fast', 'performance', 'solid', 'render'],
+        execute: () => run(() => useViewer.getState().setRenderQuality('low')),
+      },
+      {
+        id: 'editor.viewer.quality-medium',
+        label: i18n._({ id: 'editor.commands.qualityMedium', message: 'Quality: Medium' }),
+        group: 'Viewer controls',
+        icon: <Gauge className="h-4 w-4" />,
+        keywords: ['quality', 'medium', 'render'],
+        execute: () => run(() => useViewer.getState().setRenderQuality('medium')),
+      },
+      {
+        id: 'editor.viewer.quality-high',
+        label: i18n._({ id: 'editor.commands.qualityHigh', message: 'Quality: High' }),
+        group: 'Viewer controls',
         icon: <Sparkles className="h-4 w-4" />,
-        keywords: ['rendered', 'shading', 'render', 'mode', 'quality'],
-        execute: () => run(() => useViewer.getState().setShading('rendered')),
+        keywords: ['quality', 'high', 'rendered', 'render'],
+        execute: () => run(() => useViewer.getState().setRenderQuality('high')),
       },
       {
         id: 'editor.viewer.lights-on',
@@ -351,7 +377,7 @@ export function EditorCommands() {
       {
         id: 'editor.viewer.camera-snapshot',
         label: 'Take Snapshot',
-        group: 'Viewer Controls',
+        group: 'Viewer controls',
         icon: <Camera className="h-4 w-4" />,
         keywords: ['camera', 'snapshot', 'capture', 'save', 'view', 'bookmark'],
         execute: () => {
@@ -406,13 +432,13 @@ export function EditorCommands() {
       {
         id: 'editor.export.json',
         label: 'Export Scene (JSON)',
-        group: 'Export & Share',
+        group: 'Export and share',
         icon: <FileJson className="h-4 w-4" />,
         keywords: ['export', 'download', 'json', 'save', 'data'],
         execute: () =>
           run(() => {
-            const { nodes, rootNodeIds } = getSavedSceneDocument()
-            const blob = new Blob([JSON.stringify({ nodes, rootNodeIds }, null, 2)], {
+            const { nodes, rootNodeIds, familyVersions, quarantine } = getSavedSceneDocument()
+            const blob = new Blob([JSON.stringify({ nodes, rootNodeIds, ...(familyVersions ? { familyVersions } : {}), ...(quarantine ? { quarantine } : {}) }, null, 2)], {
               type: 'application/json',
             })
             const url = URL.createObjectURL(blob)
@@ -428,7 +454,7 @@ export function EditorCommands() {
             {
               id: 'editor.export.glb',
               label: 'Export 3D Model (GLB)',
-              group: 'Export & Share',
+              group: 'Export and share',
               icon: <Box className="h-4 w-4" />,
               keywords: ['export', 'glb', 'gltf', '3d', 'model', 'download'],
               execute: () => run(() => exportScene()),
@@ -438,7 +464,7 @@ export function EditorCommands() {
       {
         id: 'editor.export.share-link',
         label: 'Copy Share Link',
-        group: 'Export & Share',
+        group: 'Export and share',
         icon: <Copy className="h-4 w-4" />,
         keywords: ['share', 'copy', 'url', 'link'],
         execute: () => run(() => navigator.clipboard.writeText(window.location.href)),
@@ -446,7 +472,7 @@ export function EditorCommands() {
       {
         id: 'editor.export.screenshot',
         label: 'Take Screenshot',
-        group: 'Export & Share',
+        group: 'Export and share',
         icon: <Camera className="h-4 w-4" />,
         keywords: ['screenshot', 'capture', 'image', 'photo', 'png'],
         execute: () =>
@@ -471,6 +497,7 @@ export function EditorCommands() {
     setPreviewMode,
     exportScene,
     unitListKey,
+    i18n,
   ])
 
   return null

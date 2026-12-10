@@ -1,3 +1,4 @@
+import { collectGeometryTransferables } from '@pascal-app/core/geometry'
 /// <reference lib="webworker" />
 // The compile worker that runs inside the editor's opaque-origin sandbox frame.
 // Built into one self-contained classic script (scripts/build-sandbox.ts): the
@@ -49,13 +50,19 @@ type Request = {
   code: string
   params?: Record<string, string | number | boolean>
   inputs?: Record<string, unknown>
+  usageShape?: boolean
 }
 
 self.addEventListener('message', async (event: MessageEvent<Request>) => {
-  const { id, code, params, inputs } = event.data
+  const { id, code, params, inputs, usageShape } = event.data
   try {
-    const output = await compileGeometryScript({ code, params, inputs })
-    post({ id, ok: true, output }, [output.glb])
+    const output = await compileGeometryScript({ code, params, inputs, usageShape })
+    post({ id, ok: true, output }, [
+      ...new Set([
+        output.glb,
+        ...(output.geometry ? collectGeometryTransferables(output.geometry) : []),
+      ]),
+    ])
   } catch (error) {
     post({ id, ok: false, error: error instanceof Error ? error.message : String(error) })
   }

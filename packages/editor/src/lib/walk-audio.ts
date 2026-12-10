@@ -1,9 +1,9 @@
-import useAudio from '../store/use-audio'
+import { useAudioSettings as useAudio } from '@pascal-app/viewer/sfx'
 
 /**
- * The walkthrough's own sounds, made in Web Audio rather than shipped as files: footsteps, the
- * thud of a door or gate and the click of a switch, and the hum of a running fan, louder as the
- * walker comes close. They follow the editor's master and effects volumes and its mute.
+ * The walkthrough's own sounds, made in Web Audio rather than shipped as files: footsteps and the
+ * hum of a running fan, louder as the walker comes close. (Doors, gates and switches play the
+ * viewer's recorded cues.) They follow the shared master and effects volumes and the mute.
  */
 let context: AudioContext | null = null
 let noise: AudioBuffer | null = null
@@ -50,35 +50,8 @@ function burst(frequency: number, decay: number, peak: number) {
   source.stop(now + decay + 0.02)
 }
 
-/** A falling tone: the body of a door or gate coming to rest. */
-function thud(frequency: number, decay: number, peak: number) {
-  const ctx = audio()
-  const level = volume() * peak
-  if (!ctx || level <= 0) return
-  const osc = ctx.createOscillator()
-  osc.type = 'sine'
-  const gain = ctx.createGain()
-  const now = ctx.currentTime
-  osc.frequency.setValueAtTime(frequency, now)
-  osc.frequency.exponentialRampToValueAtTime(frequency * 0.55, now + decay)
-  gain.gain.setValueAtTime(level, now)
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + decay)
-  osc.connect(gain).connect(ctx.destination)
-  osc.start(now)
-  osc.stop(now + decay + 0.02)
-}
-
 export function playFootstep(running: boolean) {
   burst(running ? 900 : 650, running ? 0.09 : 0.12, running ? 0.32 : 0.24)
-}
-
-export function playWalkSound(kind: 'door' | 'switch') {
-  if (kind === 'door') {
-    thud(110, 0.28, 0.5)
-    burst(1800, 0.05, 0.18)
-  } else {
-    burst(4000, 0.025, 0.35)
-  }
 }
 
 // --- Fan hum -------------------------------------------------------------------------------

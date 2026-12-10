@@ -7,17 +7,20 @@ import {
   type RoofEvent,
   type RoofNode,
   type RoofSegmentNode,
-  sceneRegistry,
   useScene,
 } from '@pascal-app/core'
 import {
   consumePlacementDragRelease,
+  isGridSnapActive,
+  isMagneticSnapActive,
   markToolCancelConsumed,
+  stripPlacementMetadataFlags,
   triggerSFX,
   useEditor,
 } from '@pascal-app/editor'
 import { useCallback, useEffect, useState } from 'react'
 import * as THREE from 'three'
+import { hideNodeForPreview } from '../shared/node-batch/release'
 import {
   createRelativeRoofDrag,
   type RelativeRoofDragTarget,
@@ -66,8 +69,7 @@ export default function MoveBoxVentTool({ node }: { node: BoxVentNode }) {
         : {}
     const isNew = !!meta.isNew
 
-    const ventObj = sceneRegistry.nodes.get(node.id)
-    if (ventObj) ventObj.visible = false
+    const restoreHidden = hideNodeForPreview(node.id)
 
     let lastSnap: [number, number] | null = null
     let lastTarget: RelativeRoofDragTarget | null = null
@@ -86,9 +88,9 @@ export default function MoveBoxVentTool({ node }: { node: BoxVentNode }) {
       const rawTarget = roofDrag.resolve(event)
       if (!rawTarget) return null
       return snapRoofSurfaceNodeTarget({
-        target: snapRelativeRoofDragTarget(rawTarget, event.nativeEvent?.shiftKey === true),
+        target: snapRelativeRoofDragTarget(rawTarget, event.nativeEvent?.altKey === true),
         node,
-        bypass: event.nativeEvent?.shiftKey === true,
+        bypass: !isMagneticSnapActive() || event.nativeEvent?.altKey === true,
       })
     }
 
@@ -103,7 +105,8 @@ export default function MoveBoxVentTool({ node }: { node: BoxVentNode }) {
       const sx = Math.round(target.localX * 20) / 20
       const sz = Math.round(target.localZ * 20) / 20
       if (
-        event.nativeEvent?.shiftKey !== true &&
+        isGridSnapActive() &&
+        event.nativeEvent?.altKey !== true &&
         (!lastSnap || lastSnap[0] !== sx || lastSnap[1] !== sz)
       ) {
         triggerSFX('sfx:grid-snap')
@@ -165,15 +168,14 @@ export default function MoveBoxVentTool({ node }: { node: BoxVentNode }) {
         position: [target.localX, target.localY, target.localZ],
         rotation: original.rotation,
         visible: true,
-        metadata: {},
+        metadata: stripPlacementMetadataFlags(original.metadata),
       })
       useScene.temporal.getState().pause()
 
       st.dirtyNodes.add(targetSegmentId)
       st.dirtyNodes.add(node.id as AnyNodeId)
 
-      const obj = sceneRegistry.nodes.get(node.id)
-      if (obj) obj.visible = true
+      restoreHidden()
 
       triggerSFX('sfx:item-place')
       clearRoofSurfacePlacementGuides()
@@ -212,8 +214,7 @@ export default function MoveBoxVentTool({ node }: { node: BoxVentNode }) {
       if (original.roofSegmentId) {
         useScene.getState().dirtyNodes.add(original.roofSegmentId as AnyNodeId)
       }
-      const obj = sceneRegistry.nodes.get(node.id)
-      if (obj) obj.visible = true
+      restoreHidden()
 
       useScene.temporal.getState().resume()
       markToolCancelConsumed()
@@ -248,8 +249,7 @@ export default function MoveBoxVentTool({ node }: { node: BoxVentNode }) {
       // Safety restore — if the tool is unmounted by something other than
       // a commit / cancel path (e.g. tool change, selection wipe), leave
       // the original mesh visible rather than stranded invisible.
-      const obj = sceneRegistry.nodes.get(node.id)
-      if (obj) obj.visible = true
+      restoreHidden()
       clearRoofSurfacePlacementGuides()
       useScene.temporal.getState().resume()
     }

@@ -1,6 +1,7 @@
 import { canonicalOpeningRing } from '../lib/canonical-opening-ring'
 import type { NodePatch } from '../lib/structure-kernel'
 import { queryNodes } from '../runtime/node-queries'
+import { editRecord } from '../runtime/record-edits'
 import type { AnyNode, AnyNodeId, FloorOpeningNode, SurfaceHoleMetadata } from '../schema'
 import { FloorOpeningNode as FloorOpeningSchema } from '../schema/nodes/floor-opening'
 import { resolveCeilingHeight } from '../services/level-height'
@@ -74,8 +75,8 @@ function ownerFor(metadata: SurfaceHoleMetadata) {
 }
 
 function withoutOwnedCuts(nodes: Record<string, AnyNode>) {
-  const stripped = { ...nodes }
-  for (const node of Object.values(nodes)) {
+  const stripped = editRecord(nodes)
+  for (const node of queryNodes(nodes, { type: ['slab', 'ceiling'] })) {
     if (node.type !== 'slab' && node.type !== 'ceiling') continue
     const kept = (node.holes ?? []).flatMap((hole, index) => {
       const metadata = node.holeMetadata?.[index]
@@ -106,7 +107,7 @@ function desiredCuts(nodes: Record<string, AnyNode>) {
   for (const derive of [syncAutoElevatorOpenings, syncAutoStairOpenings]) {
     const updates = derive(draft)
     if (!updates.length) continue
-    draft = { ...draft }
+    draft = editRecord(draft)
     for (const { id, data } of updates) draft[id] = { ...draft[id], ...data } as AnyNode
   }
   return cutsFromSurfaces(draft, nodes)
@@ -114,7 +115,7 @@ function desiredCuts(nodes: Record<string, AnyNode>) {
 
 function cutsFromSurfaces(surfaces: Record<string, AnyNode>, owners: Record<string, AnyNode>) {
   const cuts: DesiredCut[] = []
-  for (const surface of Object.values(surfaces)) {
+  for (const surface of queryNodes(surfaces, { type: ['slab', 'ceiling'] })) {
     if (surface.type !== 'slab' && surface.type !== 'ceiling') continue
     for (const [index, polygon] of (surface.holes ?? []).entries()) {
       const metadata = surface.holeMetadata?.[index]
@@ -125,6 +126,69 @@ function cutsFromSurfaces(surfaces: Record<string, AnyNode>, owners: Record<stri
     }
   }
   return cuts
+}
+
+/** The level an authored stair opening is kept on: its source level for a ceiling cut, else its destination. */
+function authoredOpeningTarget(
+  opening: FloorOpeningNode,
+  owner: Extract<AnyNode, { type: 'stair' }>,
+) {
+  return opening.metadata.ownerOpeningTarget === 'source' || opening.drawnOn === 'ceiling'
+    ? owner.fromLevelId
+    : owner.toLevelId
+}
+
+/**
+ * A stair opening reshaped by hand: the floor cut and the ceiling cut below it (the stair's openings
+ * on its own two levels) take `polygon` and become openings the stair owns as drawn, so the plate
+ * and ceiling are cut by that shape (not the derived rectangle) and keep it when the stair is
+ * reselected or re-synced. The stair's current pose is recorded so they still follow it when it
+ * moves or resizes. Returns the patches; empty when `openingId` is not a stair opening that can be
+ * authored this way (an opening on a level between two the stair joins keeps following it).
+ */
+export function authorStairOpeningPatches(
+  nodes: Record<string, AnyNode>,
+  openingId: string,
+  polygon: [number, number][],
+): Array<{ id: AnyNodeId; data: Partial<FloorOpeningNode> }> {
+  const opening = nodes[openingId]
+  if (opening?.type !== 'floor-opening' || opening.source !== 'stair' || !opening.ownerId) return []
+  const owner = nodes[opening.ownerId]
+  if (owner?.type !== 'stair' || authoredOpeningTarget(opening, owner) !== opening.parentId)
+    return []
+  const segment = owner.children
+    .map((id) => nodes[id])
+    .find((node) => node?.type === 'stair-segment')
+  const footprint = stairFootprintAABB({ ...owner, position: [0, 0, 0], rotation: 0 }, nodes)
+  const pose: OwnerPose = {
+    position: owner.position,
+    rotation: owner.rotation,
+    width: owner.width,
+    runLength: segment?.type === 'stair-segment' ? segment.length : 1,
+    ...(isBox(footprint) ? { footprint } : {}),
+  }
+  const ring = canonicalOpeningRing(polygon)
+  return queryNodes(nodes, { type: 'floor-opening' }).flatMap((node) =>
+    node.type === 'floor-opening' &&
+    node.source === 'stair' &&
+    node.ownerId === owner.id &&
+    authoredOpeningTarget(node, owner) === node.parentId
+      ? [
+          {
+            id: node.id as AnyNodeId,
+            data: {
+              polygon: ring,
+              surfaceId: undefined,
+              legacyPlateCuts: undefined,
+              legacyCeilingCuts: undefined,
+              cutsPrimary: true,
+              cutsAdjacent: false,
+              metadata: { ...node.metadata, ownerPose: pose },
+            },
+          },
+        ]
+      : [],
+  )
 }
 
 export function planOwnedFloorOpenings(
@@ -147,7 +211,9 @@ export function planOwnedFloorOpenings(
     )
   )
     return []
-  const values = Object.values(nodes)
+  const values = queryNodes(nodes, {
+    type: ['floor-opening', 'slab', 'ceiling', 'stair', 'elevator'],
+  })
   const existing = values.filter(
     (node): node is FloorOpeningNode =>
       node.type === 'floor-opening' &&

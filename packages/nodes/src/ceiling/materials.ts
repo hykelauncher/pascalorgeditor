@@ -8,7 +8,12 @@ import {
   type SceneMaterial,
   type SceneMaterialId,
 } from '@pascal-app/core'
-import { createMaterial, createMaterialFromPreset, type RenderShading } from '@pascal-app/viewer'
+import {
+  createMaterial,
+  createMaterialFromPreset,
+  type RenderShading,
+  registerMaterialCacheCleanup,
+} from '@pascal-app/viewer'
 import type { Material } from 'three'
 import { float, mix, positionWorld, smoothstep } from 'three/tsl'
 import { BackSide, FrontSide, MeshBasicNodeMaterial } from 'three/webgpu'
@@ -43,11 +48,19 @@ function createCeilingGrid(color: string): MeshBasicNodeMaterial {
     side: FrontSide,
   })
   topMaterial.opacityNode = gridOpacity
+  topMaterial.userData.__pascalCachedMaterial = true
 
   return topMaterial
 }
 
 const ceilingGridCache = new Map<string, MeshBasicNodeMaterial>()
+registerMaterialCacheCleanup(() => {
+  const previous = [...ceilingGridCache.values()]
+  ceilingGridCache.clear()
+  return () => {
+    for (const material of previous) material.dispose()
+  }
+})
 
 export function getCeilingMaterials(
   color = '#999999',
@@ -75,6 +88,27 @@ export function getCeilingMaterials(
       shading,
     ),
   }
+}
+
+/**
+ * The upper face, drawn while the viewer shows ceiling tops: the ceiling's colour, facing up, so
+ * the ceiling reads as solid from above.
+ */
+export function getCeilingCapMaterial(color: string, shading: RenderShading): Material {
+  return createMaterial(
+    {
+      preset: 'custom',
+      properties: {
+        color,
+        roughness: 0.9,
+        metalness: 0,
+        opacity: 1,
+        transparent: false,
+        side: 'front',
+      },
+    },
+    shading,
+  )
 }
 
 /** Resolve through the shared caches, without mutating another surface's material. */

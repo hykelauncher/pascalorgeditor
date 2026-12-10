@@ -5,17 +5,19 @@ import {
   hasSegmentMaterialOverride,
   isIndependentRoofSegment,
   type RoofNode,
-  type RoofSegmentNode,
+  roofFaceOf,
   useLiveNodeOverrides,
   useRegistry,
+  useRegistryVersion,
   useScene,
+  useSceneNodeSelector,
 } from '@pascal-app/core'
 import {
   getRoofMaterialArray,
   isRevealAssembling,
-  levelWallCladdingRef,
   NodeRenderer,
   subscribeRevealAssembling,
+  useLevelWallRefs,
   useNodeEvents,
   useViewer,
 } from '@pascal-app/viewer'
@@ -73,16 +75,29 @@ export const RoofRenderer = ({ node: rawNode }: { node: RoofNode }) => {
   // Collect roof element IDs (chimneys, skylights, etc.) hosted by any segment.
   // Rendered outside segments-wrapper (invisible during normal mode) so elements
   // stay visible at all times.
-  const roofElementIds = useScene(
-    useShallow((state) => {
+  const roofElementIds = useSceneNodeSelector(
+    useShallow((nodes) => {
       const ids: AnyNodeId[] = []
       for (const segmentId of node.children ?? []) {
-        const seg = state.nodes[segmentId as AnyNodeId] as RoofSegmentNode | undefined
-        if (!seg) continue
+        const seg = nodes[segmentId as AnyNodeId]
+        if (seg?.type !== 'roof-segment') continue
         for (const childId of seg.children ?? []) ids.push(childId as AnyNodeId)
       }
       return ids
     }),
+  )
+
+  // Faces of other kinds (`capabilities.roofs`: a plugin's roof planes) render as their own kind,
+  // in the roof's frame, beside the shell its segments merge into. A plugin registers its kinds
+  // after the first mount: the version re-reads them.
+  useRegistryVersion()
+  const faceIds = useScene(
+    useShallow(
+      (state) =>
+        (node.children ?? []).filter((childId) =>
+          roofFaceOf(state.nodes[childId as AnyNodeId]),
+        ) as AnyNodeId[],
+    ),
   )
 
   // Segments that carry their own material/preset are rendered outside the
@@ -92,24 +107,24 @@ export const RoofRenderer = ({ node: rawNode }: { node: RoofNode }) => {
   // Two separate selectors: `useShallow` walks arrays element-wise but only
   // walks the *outer* keys of a returned object, so nested arrays inside an
   // object compare by reference and trigger an infinite re-render loop.
-  const paintedSegmentIds = useScene(
-    useShallow((state) => {
+  const paintedSegmentIds = useSceneNodeSelector(
+    useShallow((nodes) => {
       const ids: AnyNodeId[] = []
       for (const segmentId of node.children ?? []) {
-        const seg = state.nodes[segmentId as AnyNodeId] as RoofSegmentNode | undefined
-        if (!seg) continue
+        const seg = nodes[segmentId as AnyNodeId]
+        if (seg?.type !== 'roof-segment') continue
         if (hasSegmentMaterialOverride(seg) || isIndependentRoofSegment(seg))
           ids.push(segmentId as AnyNodeId)
       }
       return ids
     }),
   )
-  const unpaintedSegmentIds = useScene(
-    useShallow((state) => {
+  const unpaintedSegmentIds = useSceneNodeSelector(
+    useShallow((nodes) => {
       const ids: AnyNodeId[] = []
       for (const segmentId of node.children ?? []) {
-        const seg = state.nodes[segmentId as AnyNodeId] as RoofSegmentNode | undefined
-        if (!seg) continue
+        const seg = nodes[segmentId as AnyNodeId]
+        if (seg?.type !== 'roof-segment') continue
         if (!hasSegmentMaterialOverride(seg) && !isIndependentRoofSegment(seg))
           ids.push(segmentId as AnyNodeId)
       }
@@ -121,7 +136,7 @@ export const RoofRenderer = ({ node: rawNode }: { node: RoofNode }) => {
   const placeholderGeometry = useMemo(() => createPlaceholderGeometry(4), [])
 
   // The gable band is clad like the walls below it (their assemblies).
-  const wallCladdingRef = useScene((state) => levelWallCladdingRef(state.nodes, node))
+  const { cladding: wallCladdingRef, face: wallFaceRef } = useLevelWallRefs(node.parentId)
   const sceneMaterials = useScene((state) => state.materials)
   const customMaterial = useMemo(
     () =>
@@ -133,8 +148,18 @@ export const RoofRenderer = ({ node: rawNode }: { node: RoofNode }) => {
         sceneTheme,
         wallCladdingRef,
         sceneMaterials,
+        wallFaceRef,
       ),
-    [node, shading, textures, colorPreset, sceneTheme, wallCladdingRef, sceneMaterials],
+    [
+      node,
+      shading,
+      textures,
+      colorPreset,
+      sceneTheme,
+      wallCladdingRef,
+      sceneMaterials,
+      wallFaceRef,
+    ],
   )
 
   const material = debugColors
@@ -173,6 +198,11 @@ export const RoofRenderer = ({ node: rawNode }: { node: RoofNode }) => {
       </group>
       <group name="roof-elements">
         {roofElementIds.map((childId) => (
+          <NodeRenderer key={childId} nodeId={childId} />
+        ))}
+      </group>
+      <group name="roof-faces">
+        {faceIds.map((childId) => (
           <NodeRenderer key={childId} nodeId={childId} />
         ))}
       </group>

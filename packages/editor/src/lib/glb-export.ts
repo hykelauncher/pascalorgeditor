@@ -9,11 +9,13 @@ import {
   getLevelDisplayName,
   hidesDescendants,
   isNodeKindEnabled,
+  isOpenAirRoom,
   isOperationDoorType,
   itemClipRegistry,
   type LevelNode,
   levelBaseElevationAt,
   nodeRegistry,
+  openPlanRoomGroups,
   sceneRegistry,
   useScene,
   type WindowNode,
@@ -24,13 +26,19 @@ import {
   decorateProceduralEmission,
   getPascalTextureRef,
   isViewerPresentationTextureBorrowed,
+  pendingCompiledFrameCount,
   poseDoorMovingParts,
   poseWindowMovingParts,
+  repairDeferredWallTJunctions,
+  restoreWindowRollerShutter,
   SCENE_LAYER,
+  settleCompiledFrames,
   snapLevelsToTruePositions,
   type ViewerPresentationContribution,
   viewerPresentationRegistry,
 } from '@pascal-app/viewer'
+import { compiledSceneGeometry } from '@pascal-app/viewer/engine'
+import { nodeDisplayLabel } from '@pascal-app/viewer/ui'
 import type { Object3D } from 'three'
 import * as THREE from 'three'
 import {
@@ -41,7 +49,6 @@ import {
 import { createExportTextureUtils, type ExportTextureUtils } from './export-texture-utils'
 import { cloneExportUserData } from './export-user-data'
 import { isIfcRolePart } from './ifc-parts'
-import { nodeDisplayLabel } from './node-display-label'
 import {
   type CompressedTextureDecompressor,
   decompressCanonicalNormalMaps,
@@ -245,6 +252,7 @@ export async function waitForExportGeometry(
   scope: ExportGeometryScope = {},
   timeoutMs = 10_000,
 ): Promise<void> {
+  await settleCompiledFrames()
   const deadline = Date.now() + timeoutMs
   await nextFramesOrTimeout(Math.min(500, timeoutMs))
   while (nodesAwaitingExportGeometry(nodes, scope).length > 0) {
@@ -358,7 +366,9 @@ export async function preparePortableSceneFromViewer(
   sceneGroup: Object3D,
   nodes: Record<string, AnyNode>,
   options: GlbExportOptions = {},
+  format: 'glb' | 'usdz' = 'glb',
 ): Promise<GlbExport> {
+  await settleCompiledFrames()
   emitter.emit('thumbnail:before-capture', undefined)
   const restoreLevels = snapLevelsToTruePositions()
   let preparation: SceneExportPreparation
@@ -371,7 +381,7 @@ export async function preparePortableSceneFromViewer(
     restoreLevels()
     emitter.emit('thumbnail:after-capture', undefined)
   }
-  return completeSceneExportPreparation(preparation)
+  return completeSceneExportPreparation(preparation, format)
 }
 
 /** Serialise a prepared scene; callers own the deadline (see `exportSceneToGlb`). */
@@ -461,6 +471,7 @@ export async function prepareSceneForExportAsync(
   nodes: Record<string, AnyNode>,
   options: GlbExportOptions = {},
 ): Promise<GlbExport> {
+  await settleCompiledFrames()
   const preparation = startSceneExportPreparation(source, nodes, {
     ...options,
     purpose: options.purpose ?? 'portable',
@@ -473,6 +484,8 @@ function startSceneExportPreparation(
   inputNodes: Record<string, AnyNode>,
   options: GlbExportOptions,
 ): SceneExportPreparation {
+  if (pendingCompiledFrameCount() > 0)
+    throw new Error('Scene compilation must finish before exporting.')
   const nodes = structuredClone(inputNodes)
   const registryEntries = Array.from(sceneRegistry.nodes.entries())
   const excludedNodeTypes = new Set(options.excludedNodeTypes)
@@ -526,6 +539,16 @@ function startSceneExportPreparation(
 
   const cloneByOriginal = new Map<THREE.Object3D, THREE.Object3D>()
   const scene = cloneSceneForExport(source, excludedObjects, cloneByOriginal)
+  source.updateWorldMatrix(true, false)
+  for (const original of compiledSceneGeometry(source)) {
+    if (cloneByOriginal.has(original) || excludedObjects.has(original)) continue
+    const id = original.userData.nodeId
+    if (!nodes[id]) continue
+    const clone = cloneSceneForExport(original, excludedObjects, cloneByOriginal)
+    clone.matrix.copy(source.matrixWorld).invert().multiply(original.matrixWorld)
+    clone.matrix.decompose(clone.position, clone.quaternion, clone.scale)
+    scene.add(clone)
+  }
   cloneSkinnedSkeletons(cloneByOriginal)
   if (options.onlyVisible ?? true) {
     pruneHiddenSceneNodes(cloneByOriginal, nodes, registryEntries)
@@ -563,6 +586,7 @@ function resolveNormalMapDecompressor(options: GlbExportOptions): {
 
 async function completeSceneExportPreparation(
   preparation: SceneExportPreparation,
+  format: 'glb' | 'usdz' = 'glb',
 ): Promise<GlbExport> {
   const decompressor = resolveNormalMapDecompressor(preparation.options)
   try {
@@ -572,6 +596,7 @@ async function completeSceneExportPreparation(
     const { options } = preparation
     const byReference = (options.textures ?? 'embed') === 'reference'
     const normalizeOptions = {
+      format,
       preserveNormalMap: (texture: THREE.Texture) =>
         byReference && getPascalTextureRef(texture) !== null,
     }
@@ -590,6 +615,27 @@ async function completeSceneExportPreparation(
   }
 }
 
+function repairDeferredWallMeshesInScene(scene: THREE.Object3D): void {
+  const deferredWallMeshes: THREE.Mesh[] = []
+  const geometryRefCounts = new Map<THREE.BufferGeometry, number>()
+  scene.traverse((object) => {
+    const mesh = object as THREE.Mesh
+    if (mesh.isMesh !== true || !mesh.geometry) return
+    geometryRefCounts.set(mesh.geometry, (geometryRefCounts.get(mesh.geometry) ?? 0) + 1)
+    if (mesh.geometry.userData.wallTJunctions === 'deferred') {
+      deferredWallMeshes.push(mesh)
+    }
+  })
+  for (const mesh of deferredWallMeshes) {
+    const sharedCount = geometryRefCounts.get(mesh.geometry) ?? 1
+    if (sharedCount > 1) {
+      geometryRefCounts.set(mesh.geometry, sharedCount - 1)
+      mesh.geometry = mesh.geometry.clone()
+    }
+    repairDeferredWallTJunctions(mesh)
+  }
+}
+
 function finishSceneExportPreparation(preparation: SceneExportPreparation): GlbExport {
   const { scene, cloneByOriginal, nodes, options, registryEntries } = preparation
   const identityNodes = new Set<THREE.Object3D>()
@@ -599,6 +645,7 @@ function finishSceneExportPreparation(preparation: SceneExportPreparation): GlbE
   }
 
   const warnings = pruneNonRenderableMeshes(scene, identityNodes)
+  repairDeferredWallMeshesInScene(scene)
   sanitizeMaterialGroups(scene, identityNodes)
   convertMaterials(scene, options.textures ?? 'embed', options.purpose ?? 'viewer')
 
@@ -823,6 +870,7 @@ function buildBakeGeometryContext(
 
   return {
     resolve,
+    sceneNodes: nodes,
     children,
     siblings,
     parent,
@@ -906,14 +954,19 @@ function cloneSceneForExport(
   // LOD.copy clones every level even when called through clone(false). Export
   // walks the children itself, and plugin LOD constructors may require inputs.
   const clone =
-    source instanceof THREE.LOD ? new THREE.Group().copy(source, false) : source.clone(false)
+    source instanceof THREE.LOD || source.userData.compilerStandIn
+      ? new THREE.Group().copy(source, false)
+      : source.clone(false)
   clone.userData = cloneExportUserData(source.userData)
+  if (source.userData.compilerProxy) clone.layers.set(SCENE_LAYER)
   const renderable = source as THREE.Mesh
   const renderableClone = clone as THREE.Mesh
   if (renderable.geometry) {
     let geometry = cache.geometries.get(renderable.geometry)
     if (!geometry) {
       geometry = renderable.geometry.clone()
+      // Export owns its clones even when the live geometry belongs to a shared cache.
+      delete geometry.userData.shared
       cache.geometries.set(renderable.geometry, geometry)
     }
     renderableClone.geometry = geometry
@@ -1710,14 +1763,68 @@ function openClip(id: string, tracks: THREE.KeyframeTrack[]): THREE.AnimationCli
   return clip
 }
 
+/** Shutters share a toggle, independently of the sash's open clip. */
+function bakeWindowClip(
+  id: string,
+  node: WindowNode,
+  windowObject: THREE.Object3D,
+): THREE.AnimationClip[] {
+  const clips: THREE.AnimationClip[] = []
+  restoreWindowRollerShutter(node, windowObject)
+  const sash = bakeWindowOpenClip(id, node, windowObject)
+  if (sash) clips.push(sash)
+  const hinged = Boolean(node.shutters && node.shutters !== 'none')
+  const roller = node.rollerShutter === 'box' || node.rollerShutter === 'concealed'
+  if (!hinged && !roller) return clips
+
+  const leaves: THREE.Object3D[] = []
+  windowObject.traverse((part) => {
+    if (['shutter-left', 'shutter-right', 'shutter-outer'].includes(part.name)) leaves.push(part)
+  })
+  const rotations = new Map(leaves.map((leaf) => [leaf, [] as number[]]))
+  // A midpoint disambiguates the direction of a half-turn for quaternion interpolation.
+  for (const value of [0, 0.5, 1]) {
+    poseWindowMovingParts(node, windowObject, 0, value)
+    for (const leaf of leaves) rotations.get(leaf)!.push(...leaf.quaternion.toArray())
+  }
+  poseWindowMovingParts(node, windowObject, 0)
+  const tracks: THREE.KeyframeTrack[] = leaves.map(
+    (leaf) =>
+      new THREE.QuaternionKeyframeTrack(
+        `${leaf.uuid}.quaternion`,
+        [0, 0.5, 1],
+        rotations.get(leaf)!,
+      ),
+  )
+  if (roller) {
+    restoreWindowRollerShutter({ ...node, rollerShutterOpen: 0 }, windowObject)
+    const curtain = windowObject.getObjectByName('window-roller-curtain')
+    if (curtain) {
+      // Fixed topology: compress the full curtain towards its top, inside the lintel/box.
+      curtain.position.y = node.height / 2
+      for (const child of curtain.children) child.position.y -= node.height / 2
+      curtain.scale.y = 1 - 0.98 * (node.rollerShutterOpen ?? 1)
+      tracks.push(
+        new THREE.VectorKeyframeTrack(`${curtain.uuid}.scale`, [0, 1], [1, 1, 1, 1, 0.02, 1]),
+      )
+    }
+  }
+  if (tracks.length) {
+    const clip = new THREE.AnimationClip(`${id}: shutters`, 1, tracks)
+    clip.userData = { loop: false }
+    clips.push(clip)
+  }
+  return clips
+}
+
 /**
  * Bake a window's open motion generically: snapshot every part's pose closed,
  * pose the subtree open, and emit a track for whichever parts actually moved
  * (translation for sliding/hung sashes, rotation for casement/awning/louvre).
  * Reusing the live `poseWindowMovingParts` keeps one source of truth for window
- * kinematics. The subtree is left posed closed as the GLB's rest state.
+ * kinematics. The sash is left closed; shutters keep their saved rest pose.
  */
-function bakeWindowClip(
+function bakeWindowOpenClip(
   id: string,
   node: WindowNode,
   windowObject: THREE.Object3D,
@@ -1796,7 +1903,9 @@ function stampIdentity(
           activeWindow?: [number, number]
         }
       | undefined
+    const surfaceNodeId = object.userData.surfaceNodeId
     const surfaceNodeIds = object.userData.surfaceNodeIds
+    const plainIfcRole = object.userData.ifcRole
     const ifcRole = object.userData.pascalIfcRole
     const ifcParts = object.userData.pascalIfcParts
     const slotId = object.userData.slotId
@@ -1807,6 +1916,9 @@ function stampIdentity(
       surfaceNodeIds.every((id) => typeof id === 'string' && nodes[id])
     )
       object.userData.surfaceNodeIds = surfaceNodeIds
+    if (typeof surfaceNodeId === 'string' && nodes[surfaceNodeId])
+      object.userData.surfaceNodeId = surfaceNodeId
+    if (typeof plainIfcRole === 'string') object.userData.ifcRole = plainIfcRole
     if (typeof ifcRole === 'string') object.userData.pascalIfcRole = ifcRole
     if (Array.isArray(ifcParts) && ifcParts.every(isIfcRolePart))
       object.userData.pascalIfcParts = ifcParts
@@ -1825,6 +1937,8 @@ function stampIdentity(
     }
   })
 
+  // Open-plan room groups, computed once: /viewer lights each group as one space (see rooms.ts).
+  const openPlanGroups = openPlanRoomGroups(nodes)
   for (const [id, original] of registryEntries) {
     const node = nodes[id]
     const target = cloneByOriginal.get(original)
@@ -1855,6 +1969,17 @@ function stampIdentity(
     const clipNames = clipNamesByNode.get(id)
     if (clipNames?.length) {
       if (clipNames.some((name) => name.endsWith(': open'))) extras.openable = true
+      if (node.type === 'window' && clipNames.includes(`${id}: shutters`)) {
+        extras.shutters = true
+        extras.shuttersOpen =
+          node.shutters && node.shutters !== 'none'
+            ? (node.shutterOpen ?? 1)
+            : (node.rollerShutterOpen ?? 1)
+        if (node.rollerShutter === 'box' || node.rollerShutter === 'concealed') {
+          extras.rollerShutterOpen = node.rollerShutterOpen ?? 1
+          extras.rollerShutterAnimation = 'top-pivot-scale-y'
+        }
+      }
       extras.clips = clipNames
     }
     if (node.type === 'zone') {
@@ -1865,6 +1990,11 @@ function stampIdentity(
       extras.polygon = zone.polygon
       if (zone.holes?.length) extras.holes = zone.holes
       extras.color = zone.color
+      // Open-air rooms (porch/deck/patio, or left open on a side) are lit as outdoors in /viewer,
+      // the same as the live editor; stamp it so the bake matches (core `isOpenAirRoom`).
+      if (isOpenAirRoom(nodes, zone)) extras.open = true
+      const group = openPlanGroups.get(id)
+      if (group) extras.group = group
       target.visible = true
     }
     if (node.type === 'spawn') {

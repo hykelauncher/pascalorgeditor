@@ -1,6 +1,6 @@
 'use client'
 
-import { useScene } from '@pascal-app/core'
+import { formatNumber, parseLocalizedNumber, useLocale, useScene, usePascalI18n } from '@pascal-app/core'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { lingoUnitSpec, measurementHint, parseMeasurement } from '../../../lib/measurement-parser'
 import { useLinearDisplay } from '../../../lib/use-linear-display'
@@ -10,6 +10,7 @@ interface SliderControlProps {
   label: React.ReactNode
   value: number
   onChange: (value: number) => void
+  onDragStart?: () => void
   onCommit?: (value: number) => void
   onCancel?: () => void
   previewWhileTyping?: boolean
@@ -21,6 +22,21 @@ interface SliderControlProps {
   unit?: string
   restoreOnCommit?: boolean
   mixed?: boolean
+  /**
+   * The readout of a value, in its display unit, when it differs from the value edited (an angle
+   * read within ±180° whose stored turn is kept): typing, dragging and stepping use the value.
+   */
+  readout?: (displayValue: number) => number
+  /** Optional inline/row chip (e.g. an intent datum chip with menu and Unbind). */
+  chip?: React.ReactNode
+  /** Inline accessible status shown when a typed or dragged value hits a physical limit. */
+  clampMessage?: string | null
+  /** Fired whenever an edited value is clamped to `min` or `max` (or `null` when unclamped). */
+  onClamp?: (info: { requested: number; clamped: number; limit: 'min' | 'max' } | null) => void
+}
+
+export function parseSliderBareValue(text: string, locale: string): number | null {
+  return parseLocalizedNumber(text, locale)
 }
 
 function stepPrecision(s: number): number {
@@ -55,6 +71,7 @@ export function SliderControl({
   label,
   value,
   onChange,
+  onDragStart,
   onCommit,
   onCancel,
   previewWhileTyping = false,
@@ -66,15 +83,30 @@ export function SliderControl({
   unit = '',
   restoreOnCommit = true,
   mixed = false,
+  readout,
+  chip,
+  clampMessage,
+  onClamp,
 }: SliderControlProps) {
+  const i18n = usePascalI18n()
+  const locale = useLocale()
   // Values and bounds stay in meters; gestures and input use the displayed unit.
   const { isImperial, displayUnit, parseUnit, precision, step, toDisplay, toStored } =
     useLinearDisplay(unit, storedPrecision, storedStep)
+  const formatDisplay = useCallback(
+    (displayValue: number) =>
+      formatNumber(displayValue, {
+        locale,
+        min: precision,
+        max: precision,
+      }),
+    [locale, precision],
+  )
 
   const [isEditing, setIsEditing] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
   const [isHovered, setIsHovered] = useState(false)
-  const [inputValue, setInputValue] = useState(toDisplay(value).toFixed(precision))
+  const [inputValue, setInputValue] = useState(() => formatDisplay(toDisplay(value)))
   // Live readout while dragging. Multi-edit previews write live overrides
   // instead of the scene, so `value` would otherwise stay frozen even though
   // the meshes are moving.
@@ -94,38 +126,51 @@ export function SliderControl({
   const cancelRef = useRef(onCancel)
   cancelRef.current = onCancel
   const editingRef = useRef(false)
+  const inputDirtyRef = useRef(false)
   const labelRef = useRef<HTMLDivElement>(null)
   const shown = dragDisplay ?? value
   const valueRef = useRef(shown)
   valueRef.current = shown
 
   const clamp = useCallback((val: number) => Math.min(Math.max(val, min), max), [min, max])
+  const clampWithReport = useCallback(
+    (val: number) => {
+      const clamped = clamp(val)
+      if (onClamp) {
+        if (val < min - 1e-9) onClamp({ requested: val, clamped, limit: 'min' })
+        else if (val > max + 1e-9) onClamp({ requested: val, clamped, limit: 'max' })
+        else onClamp(null)
+      }
+      return clamped
+    },
+    [clamp, min, max, onClamp],
+  )
   // Apply a signed display-unit delta to a stored value, rounding in the
   // display unit and clamping in the stored unit.
   const applyDisplayDelta = useCallback(
     (storedValue: number, displayDelta: number, displayStep: number) =>
-      clamp(
+      clampWithReport(
         toStored(
           Number.parseFloat(
             (toDisplay(storedValue) + displayDelta).toFixed(stepPrecision(displayStep)),
           ),
         ),
       ),
-    [clamp, toDisplay, toStored],
+    [clampWithReport, toDisplay, toStored],
   )
 
   useEffect(() => {
     if (!isEditing) {
-      setInputValue(toDisplay(value).toFixed(precision))
+      setInputValue(formatDisplay(toDisplay(value)))
     }
-  }, [value, precision, isEditing, toDisplay])
+  }, [value, isEditing, toDisplay, formatDisplay])
 
   // Wheel support on the label
   useEffect(() => {
     const el = labelRef.current
     if (!el) return
     const handleWheel = (e: WheelEvent) => {
-      if (isEditing) return
+      if (isEditing || dragRef.current || !useScene.temporal.getState().isTracking) return
       e.preventDefault()
       const direction = e.deltaY < 0 ? 1 : -1
       const s = getAdjustedStep(step, e)
@@ -139,8 +184,9 @@ export function SliderControl({
 
   // Arrow key support while hovered
   useEffect(() => {
-    if (!isHovered || isEditing) return
+    if (!isHovered || isEditing || isDragging) return
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (dragRef.current || !useScene.temporal.getState().isTracking) return
       let direction = 0
       if (e.key === 'ArrowUp' || e.key === 'ArrowRight') direction = 1
       else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') direction = -1
@@ -154,11 +200,11 @@ export function SliderControl({
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isHovered, isEditing, step, applyDisplayDelta, onChange, onCommit])
+  }, [isHovered, isEditing, isDragging, step, applyDisplayDelta, onChange, onCommit])
 
   const handleLabelPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (isEditing) return
+      if (isEditing || dragRef.current || !useScene.temporal.getState().isTracking) return
       e.preventDefault()
       e.currentTarget.setPointerCapture(e.pointerId)
       dragRef.current = {
@@ -169,8 +215,9 @@ export function SliderControl({
       }
       setIsDragging(true)
       useScene.temporal.getState().pause()
+      onDragStart?.()
     },
-    [isEditing],
+    [isEditing, onDragStart],
   )
 
   const handleLabelPointerMove = useCallback(
@@ -228,6 +275,7 @@ export function SliderControl({
     const drag = dragRef.current
     dragRef.current = null
     editingRef.current = false
+    inputDirtyRef.current = false
     if (drag) {
       if (!onCancel) onChange(drag.originValue)
       useScene.temporal.getState().resume()
@@ -247,6 +295,12 @@ export function SliderControl({
   )
 
   useEffect(() => {
+    const cancelOnBlur = () => { if (dragRef.current || editingRef.current) cancelEdit() }
+    window.addEventListener('blur', cancelOnBlur)
+    return () => window.removeEventListener('blur', cancelOnBlur)
+  }, [cancelEdit])
+
+  useEffect(() => {
     if (!isDragging) return
     const escape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') cancelEdit()
@@ -257,41 +311,69 @@ export function SliderControl({
 
   const handleValueClick = useCallback(() => {
     editingRef.current = true
+    inputDirtyRef.current = false
     setIsEditing(true)
-    setInputValue(toDisplay(value).toFixed(precision))
-  }, [value, precision, toDisplay])
+    setInputValue(formatDisplay(toDisplay(value)))
+  }, [value, toDisplay, formatDisplay])
 
-  const parseInputValue = useCallback(
+  const parseRawInputValue = useCallback(
     (text: string) => {
       const spec = lingoUnitSpec(unit)
       const parsed = spec
         ? parseMeasurement(text, spec, {
             bareUnit: parseUnit ?? spec.unitId,
+            locale,
             system: isImperial ? 'us' : 'metric',
           })
         : null
-      const bare = Number(text)
-      const stored = parsed ?? (text.trim() && Number.isFinite(bare) ? toStored(bare) : null)
-      return stored === null
-        ? null
-        : clamp(toStored(Number.parseFloat(toDisplay(stored).toFixed(precision))))
+      const bare = parseSliderBareValue(text, locale)
+      // A bare number is in the display unit, so it rounds there. A measurement typed with its
+      // own unit is kept exactly: rounding it in the display unit would move it (`1 m` read as
+      // `3.28 ft` stores 0.999744 m).
+      if (bare !== null) return toStored(Number.parseFloat(bare.toFixed(precision)))
+      return parsed
     },
-    [unit, parseUnit, isImperial, toStored, clamp, toDisplay, precision],
+    [unit, parseUnit, locale, isImperial, toStored, precision],
+  )
+
+  const parseInputValue = useCallback(
+    (text: string) => {
+      const raw = parseRawInputValue(text)
+      return raw === null ? null : clamp(raw)
+    },
+    [parseRawInputValue, clamp],
   )
 
   const submitValue = useCallback(() => {
     if (!editingRef.current) return
     editingRef.current = false
-    const nextValue = parseInputValue(inputValue)
-    if (nextValue === null) {
+    const dirty = inputDirtyRef.current
+    inputDirtyRef.current = false
+    if (!dirty) {
+      setIsEditing(false)
+      return
+    }
+    const rawValue = parseRawInputValue(inputValue)
+    if (rawValue === null) {
       onCancel?.()
-      setInputValue(toDisplay(value).toFixed(precision))
+      setInputValue(formatDisplay(toDisplay(value)))
     } else {
+      const nextValue = clampWithReport(rawValue)
       onChange(nextValue)
       onCommit?.(nextValue)
     }
     setIsEditing(false)
-  }, [inputValue, parseInputValue, onCancel, onChange, onCommit, toDisplay, value, precision])
+  }, [
+    inputValue,
+    parseRawInputValue,
+    clampWithReport,
+    onCancel,
+    onChange,
+    onCommit,
+    toDisplay,
+    value,
+    formatDisplay,
+  ])
 
   const spec = lingoUnitSpec(unit)
   const hint =
@@ -299,6 +381,7 @@ export function SliderControl({
       ? measurementHint(inputValue, spec, {
           bareUnit: parseUnit ?? spec.unitId,
           system: isImperial ? 'us' : 'metric',
+          locale,
           displayUnit: parseUnit ?? spec.unitId,
           precision,
           clamp,
@@ -312,20 +395,35 @@ export function SliderControl({
       } else if (e.key === 'Escape') {
         cancelEdit()
       } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        // Nudge the draft only: Enter or blur commits it once and Escape discards it.
         e.preventDefault()
+        inputDirtyRef.current = true
         const direction = e.key === 'ArrowUp' ? 1 : -1
         const adjustedStep = getAdjustedStep(step, e)
-        const newV = applyDisplayDelta(value, direction * adjustedStep, adjustedStep)
-        onChange(newV)
-        setInputValue(toDisplay(newV).toFixed(precision))
+        const draft = parseInputValue(inputValue) ?? value
+        const newV = applyDisplayDelta(draft, direction * adjustedStep, adjustedStep)
+        if (previewWhileTyping) onChange(newV)
+        setInputValue(formatDisplay(toDisplay(newV)))
       }
     },
-    [submitValue, cancelEdit, value, precision, step, applyDisplayDelta, onChange, toDisplay],
+    [
+      submitValue,
+      cancelEdit,
+      inputValue,
+      parseInputValue,
+      value,
+      step,
+      applyDisplayDelta,
+      previewWhileTyping,
+      onChange,
+      toDisplay,
+      formatDisplay,
+    ],
   )
 
   const displayValue = toDisplay(shown)
 
-  return (
+  const row = (
     <div
       className={cn(
         'group flex h-7 w-full select-none items-center rounded-lg px-2 transition-colors',
@@ -376,10 +474,12 @@ export function SliderControl({
               </span>
             )}
             <input
+              aria-label={typeof label === 'string' ? label : undefined}
               autoFocus
               className="w-14 bg-transparent p-0 text-right font-mono text-foreground outline-none selection:bg-primary/30"
               onBlur={submitValue}
               onChange={(e) => {
+                inputDirtyRef.current = true
                 setInputValue(e.target.value)
                 if (previewWhileTyping) {
                   const next = parseInputValue(e.target.value)
@@ -402,24 +502,41 @@ export function SliderControl({
             )}
           </>
         ) : mixed && !isDragging ? (
-          <div
+          <button
+            type="button"
+            aria-label={typeof label === 'string' ? i18n._({ id: 'editor.controls.sliderControl.editLabel', message: 'Edit {label}', values: { label } }) : undefined}
             className="flex cursor-text items-center text-muted-foreground transition-colors hover:text-foreground"
             onClick={handleValueClick}
           >
-            <span className="font-mono tracking-tight">Mixed</span>
-          </div>
+            <span className="font-mono tracking-tight">{i18n._({ id: 'editor.controls.sliderControl.mixed', message: 'Mixed' })}</span>
+          </button>
         ) : (
-          <div
+          <button
+            type="button"
+            aria-label={typeof label === 'string' ? i18n._({ id: 'editor.controls.sliderControl.editLabel', message: 'Edit {label}', values: { label } }) : undefined}
             className="flex cursor-text items-center text-foreground/60 transition-colors hover:text-foreground"
             onClick={handleValueClick}
           >
             <span className="font-mono tabular-nums tracking-tight" suppressHydrationWarning>
-              {Number(displayValue.toFixed(precision)).toFixed(precision)}
+              {formatDisplay(readout ? readout(displayValue) : displayValue)}
             </span>
             {displayUnit && <span className="ml-[1px] text-muted-foreground">{displayUnit}</span>}
-          </div>
+          </button>
         )}
       </div>
+    </div>
+  )
+
+  if (!(chip || clampMessage)) return row
+  return (
+    <div className="flex flex-col gap-1" data-slider-row>
+      {row}
+      {chip ? <div className="flex items-center px-2">{chip}</div> : null}
+      {clampMessage ? (
+        <p className="px-2 text-[11px] text-amber-600 dark:text-amber-400" role="status">
+          {clampMessage}
+        </p>
+      ) : null}
     </div>
   )
 }

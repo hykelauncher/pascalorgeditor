@@ -1,6 +1,6 @@
 'use client'
 
-import { DuctFittingNode, emitter, type GridEvent, useScene } from '@pascal-app/core'
+import { DuctFittingNode, emitter, type GridEvent, usePascalI18n, useScene } from '@pascal-app/core'
 import {
   CursorSphere,
   EDITOR_LAYER,
@@ -17,10 +17,10 @@ import {
   collectScenePorts,
   type ScenePort,
 } from '@pascal-app/editor/distribution'
-import { useViewer } from '@pascal-app/viewer'
+import { prepareTranslucentPreview, usePreviewObject3D, useViewer } from '@pascal-app/viewer'
 import { Html } from '@react-three/drei'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Euler, type Material, Mesh, Quaternion, Vector3 } from 'three'
+import { Euler, Quaternion, Vector3 } from 'three'
 import { accessoryCursor } from '../shared/accessory-cursor'
 import {
   accessoryMateQuaternion,
@@ -160,6 +160,7 @@ export function resolvePlacement(
  * node happens to be selected.
  */
 const DuctFittingTool = () => {
+  const i18n = usePascalI18n()
   const activeLevelId = useViewer((s) => s.selection.levelId)
   const [placement, setPlacement] = useState<Placement | null>(null)
   const toolDefaults = useEditor((s) => s.toolDefaults['duct-fitting'])
@@ -181,42 +182,17 @@ const DuctFittingTool = () => {
     [toolDefaults],
   )
   const displayNode = placement?.node ?? previewNode
-  const ghost = useMemo(() => {
+  const ghost = usePreviewObject3D(() => {
     const group = buildDuctFittingGeometry({
       ...displayNode,
       rotation: placement?.rotation ?? displayNode.rotation,
     })
-    group.traverse((child) => {
-      // Overlay layer keeps the placement ghost out of the ink / SSGI
-      // buffers and the thumbnail export, like every other tool preview.
-      child.layers.set(EDITOR_LAYER)
-      child.raycast = () => {}
-      if (child instanceof Mesh) {
-        const clone = (material: Material) => {
-          const copy = material.clone()
-          copy.transparent = true
-          copy.opacity = PREVIEW_OPACITY
-          return copy
-        }
-        child.material = Array.isArray(child.material)
-          ? child.material.map(clone)
-          : clone(child.material)
-      }
+    prepareTranslucentPreview(group, {
+      opacity: PREVIEW_OPACITY,
+      layer: EDITOR_LAYER,
     })
     return group
   }, [displayNode, placement?.rotation])
-
-  useEffect(
-    () => () => {
-      ghost.traverse((object) => {
-        if (!(object instanceof Mesh)) return
-        object.geometry.dispose()
-        for (const material of Array.isArray(object.material) ? object.material : [object.material])
-          material.dispose()
-      })
-    },
-    [ghost],
-  )
 
   useEffect(() => {
     if (!activeLevelId) return
@@ -330,7 +306,7 @@ const DuctFittingTool = () => {
     }
   }, [activeLevelId, previewNode, support])
 
-  if (!activeLevelId || !placement) return null
+  if (!activeLevelId || !placement || !ghost) return null
 
   return (
     <LevelOffsetGroup>
@@ -362,18 +338,32 @@ const DuctFittingTool = () => {
         <div className="flex items-center gap-2 whitespace-nowrap rounded-full border border-border/60 bg-background/90 px-4 py-1.5 text-xs tabular-nums shadow-sm backdrop-blur">
           {previewNode.fittingType === 'access-panel' && (
             <span>
-              {placement.valid ? 'Place access door' : 'Hover a duct face that fits the door'}
+              {placement.valid
+                ? i18n._({
+                    id: 'node.ductFitting.tool.placeAccessDoor',
+                    message: 'Place access door',
+                  })
+                : i18n._({
+                    id: 'node.ductFitting.tool.hoverADuctFaceThatFits',
+                    message: 'Hover a duct face that fits the door',
+                  })}
             </span>
           )}
-          <span className="font-medium text-foreground">Axis {axis.toUpperCase()}</span>
+          <span className="font-medium text-foreground">
+            {i18n._({ id: 'node.ductFitting.tool.axis', message: 'Axis' })} {axis.toUpperCase()}
+          </span>
           <span aria-hidden className="text-muted-foreground">
             ·
           </span>
-          <span className="text-muted-foreground">R/T rotate</span>
+          <span className="text-muted-foreground">
+            {i18n._({ id: 'node.ductFitting.tool.rTRotate', message: 'R/T rotate' })}
+          </span>
           <span aria-hidden className="text-muted-foreground">
             ·
           </span>
-          <span className="text-muted-foreground">⌥ axis</span>
+          <span className="text-muted-foreground">
+            {i18n._({ id: 'node.ductFitting.tool.axis2', message: '⌥ axis' })}
+          </span>
         </div>
       </Html>
       {/* Port-snap halo so the user sees the click will mate, not free-place. */}

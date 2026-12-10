@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import {
   type AnyNode,
   type AnyNodeId,
@@ -18,6 +18,7 @@ import {
   SlabNode,
   WallNode,
 } from '@pascal-app/core/schema'
+import * as viewer from '@pascal-app/viewer'
 import {
   groundWindowBoxNow,
   hideFromScene,
@@ -26,6 +27,8 @@ import {
   setGroundWindow,
   useViewer,
 } from '@pascal-app/viewer'
+import { create } from '@react-three/test-renderer'
+import { createElement } from 'react'
 import {
   Group,
   Layers,
@@ -46,13 +49,16 @@ import villaAurelia from '../../lib/__fixtures__/owner-villa-aurelia-basement.js
 import {
   atCaptureSize,
   captureDimensions,
+  captureHiddenTypes,
   capturesOrthographically,
   exteriorGroundForCapture,
   interiorCutaway,
   presentFinished,
   presentWhileCapturing,
   pumpFrames,
+  ThumbnailGenerator,
   tileGrid,
+  untilSceneBuilt,
 } from './thumbnail-generator'
 
 type FakeCanvas = { width: number; height: number; style: Record<string, string> }
@@ -205,31 +211,38 @@ describe('a sheet capture session', () => {
     const viewer = useViewer.getState()
     viewer.setWallMode('down')
     viewer.setLevelMode('exploded')
-    viewer.setShading('solid')
+    viewer.setRenderQuality('low')
     viewer.setTextures(false)
     viewer.setColorPreset('white')
+    viewer.setTimeOfDay('night')
+    viewer.setWeather('overcast')
     const view = () => {
-      const { wallMode, levelMode, shading, textures, colorPreset } = useViewer.getState()
-      return { wallMode, levelMode, shading, textures, colorPreset }
+      const { wallMode, levelMode, renderQuality, textures, colorPreset, timeOfDay, weather } =
+        useViewer.getState()
+      return { wallMode, levelMode, renderQuality, textures, colorPreset, timeOfDay, weather }
     }
-    // the shading stays the user's: the capture brings its own AO
+    // the quality stays the user's: the capture brings its own AO
 
     const restore = presentFinished()
     expect(view()).toEqual({
       wallMode: 'up',
       levelMode: 'stacked',
-      shading: 'solid',
+      renderQuality: 'low',
       textures: true,
       colorPreset: 'clay',
+      timeOfDay: 'midday',
+      weather: 'fair',
     })
 
     restore()
     expect(view()).toEqual({
       wallMode: 'down',
       levelMode: 'exploded',
-      shading: 'solid',
+      renderQuality: 'low',
       textures: false,
       colorPreset: 'white',
+      timeOfDay: 'night',
+      weather: 'overcast',
     })
   })
 
@@ -239,6 +252,8 @@ describe('a sheet capture session', () => {
     viewer.setLevelMode('stacked')
     viewer.setTextures(true)
     viewer.setColorPreset('clay')
+    viewer.setTimeOfDay('midday')
+    viewer.setWeather('fair')
     let writes = 0
     const unsubscribe = useViewer.subscribe(() => {
       writes++
@@ -651,4 +666,154 @@ describe("a capture's projection", () => {
     expect(capturesOrthographically({}, user.perspective)).toBe(false)
     expect(capturesOrthographically({ snapLevels: true }, user.ortho)).toBe(false)
   })
+})
+
+describe('what a capture leaves out', () => {
+  const view: { position: [number, number, number]; target: [number, number, number] } = {
+    position: [0, 10, 10],
+    target: [0, 0, 0],
+  }
+
+  test("a picture of the person's own view keeps the scans it shows", () => {
+    // Else a project that holds only a scan saves an empty frame as its thumbnail.
+    expect(captureHiddenTypes({})).toEqual(['guide', 'spawn'])
+    expect(captureHiddenTypes({ hideTypes: ['site'] })).toEqual(['guide', 'spawn', 'site'])
+  })
+
+  test('a view the caller poses itself is of the built house alone', () => {
+    expect(captureHiddenTypes({ ortho: { ...view, viewWidth: 20 } })).toContain('scan')
+    expect(captureHiddenTypes({ perspective: view })).toContain('scan')
+    expect(
+      captureHiddenTypes({
+        cameraPose: { position: [0, 1, 0], quaternion: [0, 0, 0, 1], fov: 50 },
+      }),
+    ).toContain('scan')
+  })
+})
+
+test('capture waits across slow compiler chunks without mistaking them for a stalled scene', async () => {
+  const previous = useScene.getState()
+  useScene.setState({ nodes: {}, rootNodeIds: [], dirtyNodes: new Set() })
+  const now = performance.now
+  let time = now.call(performance)
+  performance.now = () => time
+  let pending = 3
+  const counts: number[] = []
+  const stop = mockCompilation({
+    pending: () => pending,
+    sync: () => {
+      expect(pending).toBe(0)
+    },
+    settle: async () => {
+      while (pending) {
+        time += 16_000
+        await Promise.resolve()
+        counts.push(--pending)
+      }
+    },
+  })
+  try {
+    expect(await untilSceneBuilt()).toBe(0)
+    expect(counts).toEqual([2, 1, 0])
+  } finally {
+    stop()
+    performance.now = now
+    useScene.setState(previous, true)
+  }
+})
+
+test('a failed compiler settlement prevents capture', async () => {
+  const stop = mockCompilation({
+    pending: () => 1,
+    sync: () => {},
+    settle: async () => {
+      throw new Error('worker failed')
+    },
+  })
+  try {
+    await expect(untilSceneBuilt()).rejects.toThrow('worker failed')
+  } finally {
+    stop()
+  }
+})
+
+function mockCompilation(frames: { pending(): number; sync(): void; settle(): Promise<void> }) {
+  const pending = spyOn(viewer, 'pendingCompiledFrameCount').mockImplementation(frames.pending)
+  const settle = spyOn(viewer, 'settleCompiledFrames').mockImplementation(async () => {
+    await frames.settle()
+    frames.sync()
+  })
+  return () => {
+    pending.mockRestore()
+    settle.mockRestore()
+  }
+}
+
+test.each([
+  { captureMode: 'standard' as const },
+  { captureMode: 'viewport' as const },
+  { captureMode: 'area' as const },
+  { snapLevels: true },
+  {
+    ortho: {
+      position: [3, 3, 3] as [number, number, number],
+      target: [0, 0, 0] as [number, number, number],
+      viewWidth: 10,
+    },
+  },
+  {
+    perspective: {
+      position: [3, 3, 3] as [number, number, number],
+      target: [0, 0, 0] as [number, number, number],
+      fov: 35,
+    },
+  },
+])('thumbnail request %j refuses capture before compiler settlement', async (options) => {
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  const previousRaf = globalThis.requestAnimationFrame
+  const previousCancel = globalThis.cancelAnimationFrame
+  Object.assign(globalThis, { requestAnimationFrame: () => 0, cancelAnimationFrame() {} })
+  Object.assign(globalThis, {
+    window: { requestAnimationFrame: () => 0, cancelAnimationFrame() {} },
+    document: undefined,
+  })
+  const pipeline = spyOn(viewer, 'createSnapshotPipeline').mockResolvedValue(null)
+  const settle = spyOn(viewer, 'settleCompiledFrames').mockRejectedValue(
+    new Error('pending compiler sentinel'),
+  )
+  const failures: unknown[] = []
+  const failed = (failure: unknown) => {
+    failures.push(failure)
+  }
+  emitter.on('snapshot:capture-failed', failed)
+  const renderer = await create(
+    createElement(ThumbnailGenerator, {
+      onThumbnailCapture: () => {
+        throw new Error('captured incomplete scene')
+      },
+    }),
+  )
+  try {
+    emitter.emit('camera-controls:generate-thumbnail', {
+      projectId: 'test',
+      requestId: 'compiler-wait',
+      ...options,
+    })
+    // The request queue and failure delivery are promise-based; no frame or real timer is needed.
+    for (let i = 0; i < 30 && !failures.length; i++) await Promise.resolve()
+    expect(settle).toHaveBeenCalledTimes(1)
+    expect(failures).toEqual([expect.objectContaining({ error: 'pending compiler sentinel' })])
+  } finally {
+    await renderer.unmount()
+    emitter.off('snapshot:capture-failed', failed)
+    pipeline.mockRestore()
+    settle.mockRestore()
+    Object.assign(globalThis, {
+      window: previousWindow,
+      document: previousDocument,
+      requestAnimationFrame: previousRaf,
+      cancelAnimationFrame: previousCancel,
+    })
+  }
 })

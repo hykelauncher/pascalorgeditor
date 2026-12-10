@@ -13,9 +13,9 @@ import {
   isRegistrySelectable,
   isSelectionHighlightEnabled,
   type NodeEvent,
+  nodeCrossesLevel,
   nodeRegistry,
   type RoofEvent,
-  type RoofNode,
   type RoofSegmentEvent,
   type RoofSegmentNode,
   resolveLevelId,
@@ -27,9 +27,25 @@ import {
   useLiveNodeOverrides,
   useRegistryVersion,
   useScene,
+  useSceneNodeSelector,
   wallFaceScriptPaintRefusal,
 } from '@pascal-app/core'
-import { getRoofMaterialArray, registerMaterialCacheCleanup, useViewer } from '@pascal-app/viewer'
+import {
+  commitViewportInput,
+  markHighlight,
+  ROOF_HEEL_MATERIAL_INDEX,
+  registerMaterialCacheCleanup,
+  timeSpan,
+  tintEmissive,
+  useViewer,
+  useViewerEngine,
+} from '@pascal-app/viewer'
+import type { CompilerStandIn } from '@pascal-app/viewer/engine'
+import {
+  type SelectionModifierKeys,
+  sameRoom,
+  selectionModifiersFromEvent,
+} from '@pascal-app/viewer/ui'
 import { useThree } from '@react-three/fiber'
 import { useCallback, useEffect, useRef } from 'react'
 import { type BufferGeometry, Color, type Material, type Mesh, type Object3D, Vector3 } from 'three'
@@ -54,15 +70,32 @@ import {
   isRoomOwnedPlate,
   roomOwnedPlateDrillTarget,
 } from '../../lib/floor-footprints'
+import { useFloorRegionDraft } from '../../lib/floor-region-session'
+import {
+  beginInput,
+  beginPaintMark,
+  beginSelectionMark,
+  endPaintMark,
+  endSelectionMark,
+} from '../../lib/input-marks'
 import { selectionEnabled } from '../../lib/interaction/scope'
 import {
   type ActivePaintMaterial,
-  buildRoofSurfaceMaterialPatch,
   hasActivePaintMaterial,
   resolveActivePaintMaterialFromSelection,
 } from '../../lib/material-paint'
 import { paintCommitRoute } from '../../lib/paint-commit-route'
 import { eyedropperMaterial, paintMaterialKey } from '../../lib/paint-eyedropper'
+import {
+  bindPaintIsolationEscape,
+  isolatedPaintScopes,
+  paintIsolationAwaitingTarget,
+  paintIsolationBoundaryChanged,
+  paintIsolationContains,
+  usePaintIsolation,
+  withinPaintIsolation,
+} from '../../lib/paint-isolation'
+import { isNodePaintableLevel } from '../../lib/paint-levels'
 import {
   openingPartHidden,
   paintPassesThrough,
@@ -86,11 +119,11 @@ import {
   effectivePaintScope,
   nodeSlotRoles,
   type PaintHoverInfo,
+  type PaintScope,
   paintHoverInfo,
   paintScopeRole,
   paintSurfaceLabel,
   resolvePaintScopeTargets,
-  slotDisplayLabel,
   type WallPaintHit,
 } from '../../lib/paint-scope'
 import {
@@ -102,17 +135,15 @@ import {
   usePaintOutline,
 } from '../../lib/plate-paint-affected'
 import { getHoveredRoofSegmentOutlineProxy } from '../../lib/roof-hover-outline-proxy'
-import { sameRoom } from '../../lib/room-selection'
 import { selectRoom, shouldInterceptRoom } from '../../lib/room-selection-commands'
 import { roomKeyForZone } from '../../lib/room-zone-routing'
 import {
   emitCanvasNodeSelection,
   enterBuildingFromCanvas,
+  isSelectableSiteNode,
   resolveCanvasBuildingId,
   resolveCanvasSelectionNode,
   resolveSelectedIdsForNodeClick,
-  type SelectionModifierKeys,
-  selectionModifiersFromEvent,
   shouldPreserveSelectedRoofHostTarget,
 } from '../../lib/selection-routing'
 import { emitDeleteSFX, sfxEmitter } from '../../lib/sfx-bus'
@@ -122,6 +153,7 @@ import {
   zoneAtLevelPoint,
   zoneAtWorldPoint,
 } from '../../lib/units'
+import { isWallRegionGestureActive } from '../../lib/wall-paint-region-session'
 import useDirectManipulationFeedback from '../../store/use-direct-manipulation-feedback'
 import useEditor, { type MaterialTargetRole, type Phase } from './../../store/use-editor'
 import useInteractionScope, {
@@ -136,15 +168,18 @@ import { armGroupMove3d } from './group-move-3d'
 import { classifyParticipant } from './group-transform-shared'
 import { swallowNextClick } from './node-arrow-handles'
 import { RoomHighlight3D } from './room-highlight'
-import { setEditorThreeContext } from './three-context-bridge'
 
 const isNodeInCurrentLevel = (node: AnyNode): boolean => {
   // Elevators are building-scoped, so they stay selectable across level filters.
   if (node.type === 'elevator') return true
   const currentLevelId = useViewer.getState().selection.levelId
   if (!currentLevelId) return true // No level selected, allow all
-  const nodeLevelId = resolveLevelId(node, useScene.getState().nodes)
-  return nodeLevelId === currentLevelId
+  const nodes = useScene.getState().nodes
+  return (
+    isSelectableSiteNode(node, nodes) ||
+    resolveLevelId(node, nodes) === currentLevelId ||
+    nodeCrossesLevel(node, currentLevelId, nodes)
+  )
 }
 
 type PaintInteraction = {
@@ -248,9 +283,10 @@ function resolveStairMaterialTarget(
 
 function resolveRoofMaterialTarget(
   event: RoofEvent | RoofSegmentEvent,
-): 'top' | 'edge' | 'wall' | null {
+): 'top' | 'edge' | 'wall' | 'heel' | null {
   const materialIndex = getIntersectionMaterialIndex(getEventObject(event), event.faceIndex)
   if (materialIndex === 3) return 'top'
+  if (materialIndex === ROOF_HEEL_MATERIAL_INDEX) return 'heel'
   if (materialIndex === 0) return 'edge'
   if (materialIndex === 1 || materialIndex === 2) return 'wall'
 
@@ -329,6 +365,23 @@ function getRegisteredMesh(nodeId: string): Mesh | null {
 function meshSlotRoles(node: AnyNode): string[] {
   const root = getRegisteredNodeObject(node.id)
   if (!root) return []
+  if (root.userData.compilerStandIn) {
+    const { compiler } = root as CompilerStandIn
+    const slots = compiler.identity.nodes.get(node.id) ?? []
+    return [
+      ...new Set(
+        [...slots].flatMap((key) => {
+          const part = compiler.identity.slots.get(key)!.primitive.part
+          const tag = Object.hasOwn(part.metadata ?? {}, 'slotId')
+            ? part.metadata!.slotId
+            : part.materialSlot
+          return (Array.isArray(tag) ? tag : [tag]).filter(
+            (slot): slot is string => typeof slot === 'string',
+          )
+        }),
+      ),
+    ]
+  }
   const roles = new Set<string>()
   root.traverse((object) => {
     const mesh = object as Mesh
@@ -451,47 +504,12 @@ function resolveSelectModeNodeTarget(event: NodeEvent, drill = false): AnyNode {
   return event.node
 }
 
-function previewMeshMaterial(mesh: Mesh, material: Material | Material[]): PaintPreviewCleanup {
-  const previousMaterial = mesh.material
-  mesh.material = material
-  return () => {
-    mesh.material = previousMaterial
-  }
-}
-
 function previewCursor(cursor: string): PaintPreviewCleanup {
   const previousCursor = document.body.style.cursor
   document.body.style.cursor = cursor
   return () => {
     document.body.style.cursor = previousCursor
   }
-}
-
-function applyRoofPaintPreview(
-  node: RoofNode,
-  role: 'top' | 'edge' | 'wall',
-  material: ActivePaintMaterial,
-): PaintPreviewCleanup | null {
-  const root = getRegisteredNodeObject(node.id)
-  const mesh = root?.getObjectByName('merged-roof') as Mesh | undefined
-  if (!mesh) return null
-
-  const previewNode = {
-    ...node,
-    ...buildRoofSurfaceMaterialPatch(node, role, material.material, material.materialPreset),
-  }
-  const previewMaterial = getRoofMaterialArray(
-    previewNode,
-    useViewer.getState().shading,
-    useViewer.getState().textures,
-    useViewer.getState().colorPreset,
-    useViewer.getState().sceneTheme,
-    null,
-    useScene.getState().materials,
-  )
-  if (!previewMaterial) return null
-
-  return previewMeshMaterial(mesh, previewMaterial)
 }
 
 // Chimney + dormer paint dispatch lives on their NodeDefinition's
@@ -518,16 +536,14 @@ const HIGHLIGHT_PROFILES = {
   delete: {
     color: new Color('#dc2626'),
     blend: 0.76,
-    emissiveBlend: 0.92,
-    emissiveIntensity: 0.46,
+    emissive: 0.92,
   },
   selection: {
     // Keep the real material/texture readable: no albedo tint, just a gentle
     // indigo emissive glow so it reads as selected.
     color: new Color('#818cf8'),
     blend: 0,
-    emissiveBlend: 0.4,
-    emissiveIntensity: 0.12,
+    emissive: 0.12,
   },
 } as const
 
@@ -582,15 +598,7 @@ function createHighlightedMaterial(material: Material, kind: HighlightKind): Mat
     highlightedMaterial.color = highlightedMaterial.color.clone().lerp(profile.color, profile.blend)
   }
 
-  if (highlightedMaterial.emissive instanceof Color) {
-    highlightedMaterial.emissive = highlightedMaterial.emissive
-      .clone()
-      .lerp(profile.color, profile.emissiveBlend)
-    highlightedMaterial.emissiveIntensity = Math.max(
-      highlightedMaterial.emissiveIntensity ?? 0,
-      profile.emissiveIntensity,
-    )
-  }
+  tintEmissive(highlightedMaterial, profile.color, profile.emissive)
 
   if (typeof highlightedMaterial.opacity === 'number' && highlightedMaterial.opacity < 1) {
     highlightedMaterial.transparent = true
@@ -598,7 +606,7 @@ function createHighlightedMaterial(material: Material, kind: HighlightKind): Mat
   }
 
   highlightedMaterial.needsUpdate = true
-  return highlightedMaterial
+  return markHighlight(highlightedMaterial, material)
 }
 
 function createHighlightedMaterials(
@@ -645,7 +653,7 @@ const SELECTION_STRATEGIES: Record<Phase, SelectionStrategy> = {
       useViewer.getState().setSelection({ buildingId: (node as BuildingNode).id })
     },
     handleDeselect: () => {
-      useViewer.getState().setSelection({ buildingId: null })
+      useViewer.getState().setSelection({ buildingId: null, selectedIds: [] })
     },
     isValid: (node) => node.type === 'building',
   },
@@ -654,7 +662,12 @@ const SELECTION_STRATEGIES: Record<Phase, SelectionStrategy> = {
     handleSelect: (node, nativeEvent, modifierKeys, baseSelectedIds) => {
       const { selection, setSelection } = useViewer.getState()
       const nodes = useScene.getState().nodes
-      const nodeLevelId = node.type === 'elevator' ? null : resolveLevelId(node, nodes)
+      const nodeLevelId =
+        node.type === 'elevator'
+          ? null
+          : selection.levelId && nodeCrossesLevel(node, selection.levelId, nodes)
+            ? selection.levelId
+            : resolveLevelId(node, nodes)
       const buildingId =
         node.type === 'elevator' &&
         node.parentId &&
@@ -741,20 +754,10 @@ export const SelectionManager = () => {
     [],
   )
   const mode = useEditor((s) => s.mode)
-  // The canvas element — cursor styling must land here, not on `document.body`:
-  // the editor wraps the canvas in a div with a custom `cursor: url(...)`, which
-  // (being a closer ancestor) overrides any body cursor over the canvas.
   const glDomElement = useThree((s) => s.gl.domElement)
   const camera = useThree((s) => s.camera)
   const raycaster = useThree((s) => s.raycaster)
   const setHoverHighlightMode = useViewer((s) => s.setHoverHighlightMode)
-
-  // Publish the live three context for DOM-level sessions (group pick-up
-  // move) that raycast the 3D view from outside the R3F tree.
-  useEffect(() => {
-    setEditorThreeContext({ camera, raycaster, domElement: glDomElement })
-    return () => setEditorThreeContext(null)
-  }, [camera, raycaster, glDomElement])
   const modifierKeysRef = useRef<SelectionModifierKeys>({
     meta: false,
     ctrl: false,
@@ -861,7 +864,54 @@ export const SelectionManager = () => {
       }
     }
 
+    // Not claiming the hover lets the pointer event reach the surface behind:
+    // an empty door or window, or a wall's collision hit in one of its holes.
+    const hitPassesThrough = (node: AnyNode, role: string | null, event: NodeEvent) =>
+      paintPassesThrough(node, role) ||
+      ((node.type === 'door' || node.type === 'window') &&
+        openingPartHidden(
+          getRegisteredNodeObject(node.id),
+          event.nativeEvent.ray,
+          event.nativeEvent.intersections,
+        )) ||
+      (node.type === 'wall' &&
+        wallHitInOpening(
+          getRegisteredNodeObject(node.id),
+          event.nativeEvent.ray,
+          event.nativeEvent.distance,
+        ))
+
     const resolvePaintInteraction = (event: NodeEvent): PaintInteraction | null => {
+      // Isolated painting without its object yet: a click picks the object
+      // under it instead of painting.
+      if (paintIsolationAwaitingTarget()) {
+        const node = event.node
+        if (!isNodePaintableLevel(node)) return null
+        // Through a doorway or window hole, the pick goes to what is seen
+        // behind it, as paint would: not to the wall around the hole.
+        const paintCap = nodeRegistry.get(node.type)?.capabilities?.paint
+        const role = paintCap
+          ? paintCap.resolveRole({
+              node,
+              materialIndex:
+                getIntersectionMaterialIndex(getEventObject(event), event.faceIndex) ?? null,
+              normal: event.normal,
+              localPosition: event.localPosition as readonly [number, number, number] | undefined,
+              hitObjectName: event.nativeEvent.object?.name,
+              hitObject: getEventObject(event),
+              ray: event.nativeEvent.ray,
+            })
+          : null
+        if (hitPassesThrough(node, role, event)) return null
+        return {
+          key: `isolate:${node.id}`,
+          hoveredId: node.id as AnyNodeId,
+          hoverMode: 'paint-ready',
+          paintHover: null,
+          apply: () => usePaintIsolation.getState().setTarget(node.id as AnyNodeId),
+          preview: null,
+        }
+      }
       // A region sub-mode draws its own region before painting; the
       // whole-surface hover and click stand down.
       if (paintRegionModeActive('material-paint')) return null
@@ -869,7 +919,9 @@ export const SelectionManager = () => {
       const activePaintMaterial = resolveActivePaintMaterial()
       const node = event.node
 
-      if (!isNodeInCurrentLevel(node)) return null
+      if (!isNodePaintableLevel(node)) return null
+      // Isolated painting reaches only what isolation shows.
+      if (!paintIsolationContains(node.id)) return null
 
       // The eraser clears a surface back to its default by painting with an
       // empty material — every `build*SurfaceMaterialPatch` interprets
@@ -892,9 +944,7 @@ export const SelectionManager = () => {
 
       // Registry-driven paint dispatch — kinds that declare
       // `capabilities.paint` route hover / click / preview through
-      // their definition. Wall, chimney, and dormer use this; legacy
-      // roof / stair / single-surface arms below stay until they
-      // migrate too.
+      // their definition (wall, chimney, dormer, roof, …).
       const paintCap = nodeRegistry.get(node.type)?.capabilities?.paint
       if (paintCap) {
         const materialIndex = getIntersectionMaterialIndex(getEventObject(event), event.faceIndex)
@@ -905,26 +955,10 @@ export const SelectionManager = () => {
           localPosition: event.localPosition as readonly [number, number, number] | undefined,
           hitObjectName: event.nativeEvent.object?.name,
           hitObject: getEventObject(event),
+          instanceId: event.nativeEvent.instanceId,
           ray: event.nativeEvent.ray,
         })
-        // Not claiming the hover lets the pointer event reach the surface behind:
-        // an empty door or window, or a wall's collision hit in one of its holes.
-        if (
-          paintPassesThrough(node, role) ||
-          ((node.type === 'door' || node.type === 'window') &&
-            openingPartHidden(
-              getRegisteredNodeObject(node.id),
-              event.nativeEvent.ray,
-              event.nativeEvent.intersections,
-            )) ||
-          (node.type === 'wall' &&
-            wallHitInOpening(
-              getRegisteredNodeObject(node.id),
-              event.nativeEvent.ray,
-              event.nativeEvent.distance,
-            ))
-        )
-          return null
+        if (hitPassesThrough(node, role, event)) return null
         if (isPaintPicking()) return pickInteraction(node, role, event, materialIndex ?? null)
         const compatible = role !== null && paintEnabled
         // Derive the node's slots (declared, else mesh tags) once — drives both
@@ -934,41 +968,51 @@ export const SelectionManager = () => {
         // / all matching / room). The scope is part of the key so cycling it
         // (Shift) re-keys the interaction → the preview re-applies for the new
         // spread instead of being deduped to the single-surface preview.
-        const hover = compatible && role ? paintHoverInfo(node, role, slotRoles) : null
-        // A scope carried over from another surface paints what the chip
-        // shows for this one: the narrowest when it isn't offered here.
-        const scope = effectivePaintScope(
-          useEditor.getState().paintScope,
-          hover?.scopes ?? ['single'],
-        )
         const wallHit = resolveWallPaintHit(event)
-        const scopeTargets =
+        const targetsFor = (forScope: PaintScope) =>
           compatible && role
             ? resolvePaintScopeTargets({
                 node,
                 role,
-                scope,
+                scope: forScope,
                 nodes: useScene.getState().nodes,
                 spaces: useEditor.getState().spaces,
                 slotRolesOf: () => slotRoles,
                 wallHit,
               })
             : []
+        const ownHover = compatible && role ? paintHoverInfo(node, role, slotRoles) : null
+        // Under isolation the chip offers only spreads that stay inside it:
+        // "All matching" must not reach a hidden copy, nor "Whole room" a
+        // hidden wall. Offered scopes, preview and commit share this boundary.
+        const hover = ownHover
+          ? { ...ownHover, scopes: isolatedPaintScopes(ownHover.scopes, targetsFor) }
+          : null
+        // A scope carried over from another surface paints what the chip
+        // shows for this one: the narrowest when it isn't offered here.
+        const scope = effectivePaintScope(
+          useEditor.getState().paintScope,
+          hover?.scopes.length ? hover.scopes : ['single'],
+        )
+        const scopeTargets = withinPaintIsolation(targetsFor(scope))
         // What the click changes on floor plates, fallbacks included (a room's
         // floor carries its unpainted steps): the outline. The preview draws
         // the same set, each follower through the surface it follows.
         const scopeRole = compatible && role ? paintScopeRole(node, role, scope) : null
         const sceneNodes = useScene.getState().nodes
-        const affected = scopeRole
+        const affectedAll = scopeRole
           ? (plateAffectedSurfaces(sceneNodes, node, scopeRole, { erasing: eraser }) ??
             ceilingAffectedSurfaces(node, scopeRole))
           : null
-        const previewTargets = mergePaintSurfaces(
-          scopeTargets,
-          scopeRole
-            ? (platePreviewSurfaces(sceneNodes, node, scopeRole) ??
-                ceilingAffectedSurfaces(node, scopeRole))
-            : null,
+        const affected = affectedAll ? withinPaintIsolation(affectedAll) : null
+        const previewTargets = withinPaintIsolation(
+          mergePaintSurfaces(
+            scopeTargets,
+            scopeRole
+              ? (platePreviewSurfaces(sceneNodes, node, scopeRole) ??
+                  ceilingAffectedSurfaces(node, scopeRole))
+              : null,
+          ),
         )
         const scopeTargetKey = previewTargets
           .map((target) => `${target.nodeId}:${target.role}`)
@@ -990,16 +1034,20 @@ export const SelectionManager = () => {
                     wallFaceScriptPaintRefusal(node, role)
                   usePaintRegionMode.getState().setNotice(refusal?.message ?? null)
                   if (refusal) return
+                  const paintMark = beginPaintMark(node.type, event.nativeEvent?.timeStamp)
                   // Spread targets are all the same slot-model kind, so one
                   // batched commit writes them in a single undo step; only
                   // the hovered surface itself keeps the kind's own commit
                   // (covers non-slot kinds too) — see `paintCommitRoute`.
                   if (paintCommitRoute(scopeTargets, node.id, role) === 'fanout') {
-                    commitPaintScopeFanout(
-                      scopeTargets,
-                      paintSpec.material,
-                      paintSpec.materialPreset,
+                    timeSpan('store-commit', () =>
+                      commitPaintScopeFanout(
+                        scopeTargets,
+                        paintSpec.material,
+                        paintSpec.materialPreset,
+                      ),
                     )
+                    endPaintMark(paintMark)
                     return
                   }
                   const args = {
@@ -1008,16 +1056,19 @@ export const SelectionManager = () => {
                     material: paintSpec.material,
                     materialPreset: paintSpec.materialPreset,
                   }
-                  if (paintCap.commit) {
-                    paintCap.commit(args)
-                  } else {
-                    useScene
-                      .getState()
-                      .updateNode(
-                        node.id as AnyNodeId,
-                        paintCap.buildPatch(args) as Partial<AnyNode>,
-                      )
-                  }
+                  timeSpan('store-commit', () => {
+                    if (paintCap.commit) {
+                      paintCap.commit(args)
+                    } else {
+                      useScene
+                        .getState()
+                        .updateNode(
+                          node.id as AnyNodeId,
+                          paintCap.buildPatch(args) as Partial<AnyNode>,
+                        )
+                    }
+                  })
+                  endPaintMark(paintMark)
                 }
               : null,
           preview:
@@ -1063,51 +1114,7 @@ export const SelectionManager = () => {
         }
       }
 
-      // A segment paints through its definition's `capabilities.paint`; the merged shell's hit is
-      // the roof's, and fans to it.
-      if (node.type === 'roof') {
-        const role = resolveRoofMaterialTarget(event as RoofEvent)
-        if (isPaintPicking()) return pickInteraction(node, role, event, null)
-        const compatible = role !== null && paintEnabled
-        return {
-          key: `roof:${node.id}:${role ?? 'unsupported'}:${eraser ? 'erase' : 'paint'}`,
-          hoveredId: node.id as AnyNodeId,
-          hoverMode: compatible ? (eraser ? 'erase-ready' : 'paint-ready') : 'paint-disabled',
-          // Roof isn't on the slot model (role-specific fields, custom commit),
-          // so it offers only the single surface — but still labels it.
-          paintHover:
-            compatible && role
-              ? {
-                  scopes: ['single'],
-                  slotLabel: slotDisplayLabel(node, role),
-                  nodeNoun: 'roof',
-                }
-              : null,
-          apply:
-            compatible && role
-              ? () => {
-                  useScene
-                    .getState()
-                    .updateNode(
-                      node.id as AnyNodeId,
-                      buildRoofSurfaceMaterialPatch(
-                        node,
-                        role,
-                        paintSpec.material,
-                        paintSpec.materialPreset,
-                      ),
-                    )
-                }
-              : null,
-          preview:
-            compatible && role
-              ? () => applyRoofPaintPreview(node, role, paintSpec)
-              : () => previewCursor('not-allowed'),
-        }
-      }
-
-      // Only `roof` reaches a legacy paint arm (above) — every
-      // other paintable kind declares `capabilities.paint` and returns from the
+      // Every paintable kind declares `capabilities.paint` and returns from the
       // registry-driven dispatch at the top of this function.
 
       const disabledNodeTypes = ['zone']
@@ -1200,7 +1207,8 @@ export const SelectionManager = () => {
 
       // Picking switches sub-mode synchronously and replays the hover, replacing
       // the event claim. Consume this click before a farther hit can paint.
-      if (isPaintPicking()) event.stopPropagation()
+      // Picking the isolated object likewise must not reach a farther surface.
+      if (isPaintPicking() || interaction.key.startsWith('isolate:')) event.stopPropagation()
       interaction.apply()
       sfxEmitter.emit('sfx:paint-apply')
       if (activePreview?.key === interaction.key) {
@@ -1254,6 +1262,10 @@ export const SelectionManager = () => {
       onEnter(lastEnterEvent)
     })
     const releasePickHold = bindPaintPickHold(window)
+    const releaseIsolationEscape = bindPaintIsolationEscape(
+      window,
+      () => useFloorRegionDraft.getState().draft !== null || isWallRegionGestureActive(),
+    )
     // So does switching the sub-mode (the eyedropper held on Alt, a mode icon).
     const unsubscribePaintMode = usePaintRegionMode.subscribe((state, prev) => {
       if (state.mode === prev.mode || !lastEnterEvent) return
@@ -1262,10 +1274,21 @@ export const SelectionManager = () => {
       onEnter(lastEnterEvent)
     })
 
+    // Isolation taken up or let go changes what a click does (pick or paint,
+    // which scopes) and flies the camera, so the last hover no longer lies
+    // under the pointer: drop it, as a leave would, until the pointer moves.
+    const unsubscribePaintIsolation = usePaintIsolation.subscribe((state, prev) => {
+      if (!paintIsolationBoundaryChanged(state, prev) || !lastEnterEvent) return
+      claimedEvent = null
+      onLeave(lastEnterEvent)
+    })
+
     return () => {
       unsubscribePaintScope()
       unsubscribePaintMode()
+      unsubscribePaintIsolation()
       releasePickHold()
+      releaseIsolationEscape()
       for (const type of subscribedKinds) {
         emitter.off(`${type}:enter` as any, onEnter as any)
         emitter.off(`${type}:move` as any, onEnter as any)
@@ -1703,13 +1726,15 @@ export const SelectionManager = () => {
       // From site the house is one thing: a hit anywhere on it picks its
       // building and goes inside, where the next click picks a room or element.
       if (useEditor.getState().phase === 'site') {
-        if (!enterBuildingFromCanvas(node)) return
-        event.stopPropagation()
-        clickHandledRef.current = true
-        setTimeout(() => {
-          clickHandledRef.current = false
-        }, 50)
-        return
+        if (enterBuildingFromCanvas(node)) {
+          event.stopPropagation()
+          clickHandledRef.current = true
+          setTimeout(() => {
+            clickHandledRef.current = false
+          }, 50)
+          return
+        }
+        if (!isSelectableSiteNode(node, useScene.getState().nodes)) return
       }
 
       if (isNodeInCurrentLevel(node) && roomPickingEnabled()) {
@@ -1807,12 +1832,14 @@ export const SelectionManager = () => {
           return
         }
 
+        const selectionMark = beginSelectionMark(nodeToSelect.id, event.nativeEvent?.timeStamp)
         activeStrategy.handleSelect(
           nodeToSelect,
           event.nativeEvent,
           modifierKeysRef.current,
           selectedIdsBeforeRouting,
         )
+        endSelectionMark(selectionMark)
         emitCanvasNodeSelection(nodeToSelect)
 
         let nextMaterialTargetHandled = false
@@ -1835,6 +1862,7 @@ export const SelectionManager = () => {
               localPosition: event.localPosition as readonly [number, number, number] | undefined,
               hitObjectName: event.nativeEvent.object?.name,
               hitObject: getEventObject(event),
+              instanceId: event.nativeEvent.instanceId,
               ray: event.nativeEvent.ray,
             })
             if (role) {
@@ -1933,7 +1961,9 @@ export const SelectionManager = () => {
         if (zone) paintZoneMembership(focusedUnitId, zone.id)
         return
       }
+      const selectionMark = beginSelectionMark('', nativeEvent?.timeStamp)
       SELECTION_STRATEGIES[useEditor.getState().phase].handleDeselect()
+      endSelectionMark(selectionMark)
       useEditor.getState().setSelectedMaterialTarget(null)
     }
     emitter.on('grid:click', onGridClick)
@@ -1975,11 +2005,14 @@ export const SelectionManager = () => {
       })
       // From site the click picks the whole building, so the hover shows it.
       if (useEditor.getState().phase === 'site') {
-        const buildingId = resolveCanvasBuildingId(node, useScene.getState().nodes)
-        if (!buildingId) return
-        event.stopPropagation()
-        useViewer.getState().setHoveredId(buildingId as AnyNodeId)
-        return
+        const nodes = useScene.getState().nodes
+        const buildingId = resolveCanvasBuildingId(node, nodes)
+        if (buildingId) {
+          event.stopPropagation()
+          useViewer.getState().setHoveredId(buildingId as AnyNodeId)
+          return
+        }
+        if (!isSelectableSiteNode(node, nodes)) return
       }
 
       if (node.type === 'building' || node.type === 'site') return
@@ -2010,7 +2043,10 @@ export const SelectionManager = () => {
         selectedIds: useViewer.getState().selection.selectedIds,
       })
       const nodeId =
-        useEditor.getState().phase === 'site' ? resolveCanvasBuildingId(node, nodes) : node.id
+        useEditor.getState().phase === 'site'
+          ? (resolveCanvasBuildingId(node, nodes) ??
+            (isSelectableSiteNode(node, nodes) ? node.id : null))
+          : node.id
       if (nodeId && useViewer.getState().hoveredId === nodeId) {
         useViewer.setState({ hoveredId: null })
       }
@@ -2041,12 +2077,14 @@ export const SelectionManager = () => {
         if (zone) {
           event.stopPropagation()
           cancelPendingZonePaint(zone.id)
+          const selectionMark = beginSelectionMark(zone.id, event.nativeEvent?.timeStamp)
           SELECTION_STRATEGIES.building.handleSelect(
             zone,
             event.nativeEvent,
             modifierKeysRef.current,
             [],
           )
+          endSelectionMark(selectionMark)
           return
         }
       }
@@ -2055,12 +2093,14 @@ export const SelectionManager = () => {
       // into the segment under the cursor.
       if (node.type === 'roof-segment' || node.type === 'stair-segment') {
         event.stopPropagation()
+        const selectionMark = beginSelectionMark(node.id, event.nativeEvent?.timeStamp)
         SELECTION_STRATEGIES.building.handleSelect(
           node,
           event.nativeEvent,
           modifierKeysRef.current,
           useViewer.getState().selection.selectedIds,
         )
+        endSelectionMark(selectionMark)
       }
     }
 
@@ -2121,8 +2161,10 @@ export const SelectionManager = () => {
       // Play appropriate SFX
       emitDeleteSFX(node.type)
 
+      const input = beginInput('delete', event.nativeEvent?.timeStamp)
       useScene.getState().deleteNode(node.id as AnyNodeId)
       if (node.parentId) useScene.getState().dirtyNodes.add(node.parentId as AnyNodeId)
+      commitViewportInput(input)
 
       // Clear hover since the node is gone
       if (useViewer.getState().hoveredId === node.id) {
@@ -2435,6 +2477,9 @@ const SelectionMaterialSync = () => {
 }
 
 const EditorOutlinerSync = () => {
+  const engine = useViewerEngine()
+  const selectedSubId = useViewer((s) => s.selectedSubId)
+  const hoveredSubId = useViewer((s) => s.hoveredSubId)
   const phase = useEditor((s) => s.phase)
   const selection = useViewer((s) => s.selection)
   const previewSelectedIds = useViewer((s) => s.previewSelectedIds)
@@ -2442,7 +2487,17 @@ const EditorOutlinerSync = () => {
   const geometryRevision = useViewer((s) => s.geometryRevision)
   const registryVersion = useRegistryVersion()
   const outliner = useViewer((s) => s.outliner)
-  const nodes = useScene((s) => s.nodes)
+  const nodes = useSceneNodeSelector((sceneNodes) => {
+    for (const id of [
+      ...selection.selectedIds,
+      ...previewSelectedIds,
+      ...(hoveredId ? [hoveredId] : []),
+    ]) {
+      const node = sceneNodes[id]
+      if (node && phase === 'site') isSelectableSiteNode(node, sceneNodes)
+    }
+    return useScene.document.view().nodes
+  })
   const paintOutline = usePaintOutline((s) => s.surfaces)
 
   useEffect(() => {
@@ -2450,9 +2505,17 @@ const EditorOutlinerSync = () => {
     void registryVersion
     let idsToHighlight: string[] = []
 
-    // 1. Site outlines the building; inside it, the selection.
+    // Site elements take precedence over the building context's outline.
     if (phase === 'site') {
-      if (selection.buildingId) idsToHighlight = [selection.buildingId]
+      idsToHighlight = Array.from(
+        new Set([...selection.selectedIds, ...previewSelectedIds]),
+      ).filter((id) => {
+        const node = nodes[id as AnyNodeId]
+        return node && isSelectableSiteNode(node, nodes)
+      })
+      if (idsToHighlight.length === 0 && selection.buildingId) {
+        idsToHighlight = [selection.buildingId]
+      }
     } else {
       idsToHighlight = Array.from(new Set([...selection.selectedIds, ...previewSelectedIds]))
     }
@@ -2462,8 +2525,13 @@ const EditorOutlinerSync = () => {
     for (const id of idsToHighlight) {
       const node = nodes[id as AnyNodeId]
       if (!(node && isSelectionHighlightEnabled(node.type))) continue
-      const obj = sceneRegistry.nodes.get(id)
-      if (obj?.parent) outliner.selectedObjects.push(obj)
+      const compiled =
+        engine?.compiler.outline(selectedSubId?.startsWith(id) ? selectedSubId : id) ?? []
+      if (compiled.length) outliner.selectedObjects.push(...compiled)
+      else {
+        const obj = sceneRegistry.nodes.get(id)
+        if (obj?.parent) outliner.selectedObjects.push(obj)
+      }
     }
 
     outliner.hoveredObjects.length = 0
@@ -2481,7 +2549,9 @@ const EditorOutlinerSync = () => {
             hoveredNode.type === 'roof-segment'
               ? (getHoveredRoofSegmentOutlineProxy(hoveredId) ?? sceneRegistry.nodes.get(hoveredId))
               : sceneRegistry.nodes.get(hoveredId)
-          if (obj?.parent) outliner.hoveredObjects.push(obj)
+          const compiled = engine?.compiler.outline(hoveredSubId ?? hoveredId) ?? []
+          if (compiled.length) outliner.hoveredObjects.push(...compiled)
+          else if (obj?.parent) outliner.hoveredObjects.push(obj)
         }
       }
     }
@@ -2495,6 +2565,9 @@ const EditorOutlinerSync = () => {
     outliner,
     nodes,
     paintOutline,
+    engine,
+    selectedSubId,
+    hoveredSubId,
   ])
 
   return null

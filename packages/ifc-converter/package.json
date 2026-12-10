@@ -1,6 +1,6 @@
 {
   "name": "@pascal-app/ifc-converter",
-  "version": "1.0.6",
+  "version": "1.1.6",
   "description": "IFC → Pascal scene-graph conversion. Pure logic — no DOM, no React.",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,21 +19,25 @@
   },
   "files": [
     "dist",
+    "!dist/__bench__",
     "README.md"
   ],
   "scripts": {
-    "build": "tsc --build",
-    "dev": "tsgo --build --watch",
+    "build": "tsc --build && bun ../../scripts/fix-node-esm-imports.ts dist",
+    "check-types": "tsc -p tsconfig.bench.json --pretty false",
+    "dev": "tsc --build --watch",
     "test": "bun test tests",
-    "prepublishOnly": "npm run build"
+    "bench:normals": "bun run src/__bench__/normal-recompute.bench.ts",
+    "smoke:node": "node --input-type=module -e \"await import('./dist/index.js'); await import('./dist/export/index.js')\"",
+    "prepublishOnly": "npm run build && npm run smoke:node"
   },
   "dependencies": {
-    "@pascal-app/core": "^1.0.6",
-    "web-ifc": "^0.0.78"
+    "@pascal-app/core": "^1.1.6",
+    "web-ifc": "^0.0.80"
   },
   "devDependencies": {
     "@pascal/typescript-config": "*",
-    "@types/bun": "^1.4.4",
+    "@types/bun": "^1.4.5",
     "typescript": "7.0.2"
   },
   "repository": {

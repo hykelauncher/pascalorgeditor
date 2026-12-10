@@ -75,6 +75,10 @@ export function EditorLayoutMobile({
   const [committedSheetH, setCommittedSheetH] = useState(0)
 
   const currentTab = sidebarTabs.find((t) => t.id === activePanel)
+  // Entries another one stands for (each plugin, under Plugins) stay out of the tab bar; their
+  // panels still open, from that entry's panel, and keep it lit.
+  const barTabs = sidebarTabs.filter((t) => !t.menuParent)
+  const barActiveTab = currentTab?.menuParent ?? activePanel
 
   // Sync the editor mode with the active tab:
   // - Entering Chat always drops to Select (chat is a composing context).
@@ -224,13 +228,13 @@ export function EditorLayoutMobile({
       >
         {/* Viewer column: sized by committed sheet height */}
         <div className="absolute inset-x-0 top-0 overflow-hidden" style={{ height: viewerHeight }}>
-          <div className="relative h-full w-full">
+          <div className="relative h-full w-full" data-pascal-editor-stage>
             {(viewBar || viewerToolbarLeft || viewerToolbarRight) && !isCaptureMode && (
               <div className="pointer-events-none absolute top-3 right-3 left-3 z-20 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   {viewBar && (
                     <div data-view-bar={0}>
-                      <ViewTabs className="shadow-elevation-4" pane={0} />
+                      <ViewTabs pane={0} />
                     </div>
                   )}
                   <div className="pointer-events-auto flex items-center gap-2">
@@ -274,7 +278,7 @@ export function EditorLayoutMobile({
       </div>
 
       {!isCaptureMode && sidebarTabs.length > 0 && (
-        <MobileTabBar activeTab={activePanel} onTabPress={handleTabPress} tabs={sidebarTabs} />
+        <MobileTabBar activeTab={barActiveTab} onTabPress={handleTabPress} tabs={barTabs} />
       )}
     </div>
   )

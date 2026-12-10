@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Removed
+
+- **Public agent skills** — Dropped the `furniture-fit` skill from the public plugin, marketplace listings, and validation surface (agent skills plugin 0.1.13).
+
 ### Features
 
 - **`view_scene` sees the house as a front photo does.** `from` also takes the sides a photo is named by, standing in the street: `street`, `street-left`, `street-right`, `left`, `right`, `back`, `back-left`, `back-right`, from the street edge the site records, else the house's own front (its −z, the way a generated house faces; core's `buildingStreet`, which the hosted Architect's street-relative tools read too). `camera: 'current'` looks through the person's own view where the host has one (the MCP refuses it, `no_current_camera`), `lighting` renders the picture in a photo's light (`day`, `overcast`, `sunset`, `dusk`, `night`) and `maxPx` makes it smaller (a picture is never longer than 1920 px). A view of a building, or of the whole scene, frames its roofs with its storeys, and a plugin's node on a level (a roof plane) up to its storey's top; a street side with buildings on several sites and no target or interior floor is refused (`which_building`). A `SceneViewHost` receives the `lighting` to render in. `camera-controls:capture-session` is a typed event, counted once in core (`isCaptureSessionOn`, `subscribeCaptureSessions`) from the moment it loads: runs that overlap (a sheet's pictures, an agent's view) present the finished house once and put the person's view back after the last, and a plugin draws its own finished view from the same count. Every picture is planned at 1920 × 1200, and `interior: { levelId }` looks inside one floor ([#1034](https://github.com/pascalorg/editor/pull/1034), [#1051](https://github.com/pascalorg/editor/pull/1051), [#1075](https://github.com/pascalorg/editor/pull/1075))
@@ -24,6 +28,11 @@
 
 ### Breaking
 
+- **`PASCAL_ALLOWED_ASSET_ORIGINS` is read by one parser, in core and `safeFetch` alike** ([#1158](https://github.com/pascalorg/editor/pull/1158), [#1161](https://github.com/pascalorg/editor/pull/1161), [#1163](https://github.com/pascalorg/editor/pull/1163)):
+  - For scene asset URLs, a whitespace-only value now admits no `https:` origin. It used to mean unset there (any `https:` asset accepted); now, like a value whose entries are all invalid, it is an allowlist with no valid entry, with a warning. Asset URLs that never consult the allowlist (`asset://`, `blob:`, `data:image/`, app-relative paths, localhost `http`) are still accepted. `safeFetch` is unchanged here: it already refused every fetch for such a value. Leave the variable unset or empty for no allowlist.
+  - Core now normalises each entry to its origin. An entry with a trailing slash, uppercase letters, the default port (`:443`), a path or credentials now grants that origin, where before core matched it against nothing; credentials are dropped with a warning.
+  - Only `http:` and `https:` entries count. Other schemes (`blob:`, `ftp:`, `ws:`, …) and wildcard hosts (`https://*.example.com`) are skipped with a warning. Scene asset URLs still accept only `https:` origins, so an allowlist of only `http:` entries rejects them all, with a warning.
+  - The log line for a skipped entry is renamed from `[pascal-mcp] safe_fetch_allowlist_entry_ignored {"entry": …}` to `[pascal] asset_allowlist_entry_ignored {"index": …, "reason": …}` and no longer includes the entry; dropped credentials log `[pascal] asset_allowlist_entry_credentials_dropped {"index": …}`. Update alerts that match the old name.
 - **Three MCP tools retired.** `validate_scene` → `verify_scene`, `find_nodes` → `find_by_type`, `describe_node` → `get_node`. They are no longer listed; a call to one answers `tool_retired` with its `replacement` ([#1081](https://github.com/pascalorg/editor/pull/1081), [#1084](https://github.com/pascalorg/editor/pull/1084))
 - **The editor no longer forces dark chrome.** A host that wants it dark puts `dark` on an ancestor and on `<body>` (or `<html>`) for the menus that portal there; the standalone app does ([#1041](https://github.com/pascalorg/editor/pull/1041))
 - **`viewMode` / `setViewMode` are deprecated** for views (`viewLayouts`, `visibleScene`, `isViewVisible`). They still work and old preferences migrate ([#1023](https://github.com/pascalorg/editor/pull/1023))

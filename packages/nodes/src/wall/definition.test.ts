@@ -15,8 +15,8 @@ import {
 import { createConicalRoofSectorAboveWall } from '../roof/conical-roof'
 import { wallDefinition } from './definition'
 
-test('wallDefinition records the F2 assembly schema version', () => {
-  expect(wallDefinition.schemaVersion).toBe(10)
+test('wallDefinition negotiates the wall top binding schema version', () => {
+  expect(wallDefinition.schemaVersion).toBe(12)
 })
 
 test('walls host F2 assembly layers whose sum is the stored thickness', () => {
@@ -90,6 +90,19 @@ describe('wallDefinition floor-plan extension', () => {
 
     const canCurve = getFloorplanNodeExtension(wallDefinition)?.actionMenu?.canCurve
     expect(canCurve?.({ node: wall, nodes })).toBe(false)
+  })
+  test('takes its own plan hits and shows typeable dimensions only between rooms', () => {
+    const extension = getFloorplanNodeExtension(wallDefinition)
+    expect(extension?.planHitSelectsNode).toBe(true)
+    const wall = wallDefinition.schema.parse({
+      id: 'wall_lone',
+      parentId: 'level_lone',
+      start: [0, 0],
+      end: [4, 0],
+    })
+    const nodes = { [wall.id]: wall } as Record<AnyNodeId, AnyNode>
+    // A wall bounding no room has no room widths to show.
+    expect(extension?.selectionDimensions?.({ node: wall, nodes, faces: 'both' })).toEqual([])
   })
 })
 

@@ -11,8 +11,10 @@ import {
   useLiveTransforms,
   useRegistry,
   useScene,
+  useSceneNodeSelector,
 } from '@pascal-app/core'
 import {
+  CEILING_CAP_MESH,
   CEILING_REGION_MESH,
   type CeilingRegionMaterial,
   createSurfaceRoleMaterial,
@@ -23,27 +25,31 @@ import {
   useViewer,
 } from '@pascal-app/viewer'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
-import { BackSide, type Mesh } from 'three/webgpu'
+import type { BufferGeometry, Mesh } from 'three'
+import { BackSide, FrontSide } from 'three/webgpu'
 import { createPlaceholderGeometry } from '../shared/placeholder-geometry'
-import { ceilingColorFromRef, getCeilingMaterials, resolveCeilingFinish } from './materials'
+import {
+  ceilingColorFromRef,
+  getCeilingCapMaterial,
+  getCeilingMaterials,
+  resolveCeilingFinish,
+} from './materials'
 
 function createEmptyGeometry() {
   return createPlaceholderGeometry()
 }
 
+// The cap is only seen: a click from above still reaches what it reached without it.
+const noopRaycast = () => {}
+
 export const CeilingRenderer = ({ node }: { node: CeilingNode }) => {
   const ref = useRef<Mesh>(null!)
   const handlers = useNodeEvents(node, 'ceiling')
   const placeholderGeometry = useMemo(createEmptyGeometry, [])
-  const gridPlaceholderGeometry = useMemo(createEmptyGeometry, [])
 
   useRegistry(node.id, 'ceiling', ref)
   // Build the real geometry on mount instead of relying on a child item to
-  // mark us dirty (CeilingSystem only rebuilds dirty ceilings). Ceiling-hosted
-  // items are async GLB loads, so without this the ceiling holds its
-  // placeholder geometry until the first child finishes downloading — and a
-  // childless ceiling would never build at all. Mirrors WallRenderer /
-  // RoofRenderer.
+  // mark us dirty (CeilingSystem only rebuilds dirty ceilings).
   useLayoutEffect(() => {
     useScene.getState().markDirty(node.id)
   }, [node.id])
@@ -52,6 +58,7 @@ export const CeilingRenderer = ({ node }: { node: CeilingNode }) => {
   const libraryMaterialsVersion = useLibraryMaterialsVersion()
   const colorPreset = useViewer((s) => s.colorPreset)
   const sceneTheme = useViewer((s) => s.sceneTheme)
+  const showTop = useViewer((s) => s.showCeilingTops)
   // Subscribe to the scene-material library so editing a `scene:` material the
   // ceiling slot references re-tints it live.
   const sceneMaterials = useScene((s) => s.materials)
@@ -59,7 +66,7 @@ export const CeilingRenderer = ({ node }: { node: CeilingNode }) => {
   // Resolved height: explicit when stored, else the live level-top bound
   // (primitive selector, so follows-mode ceilings track level-height edits
   // and covering-slab changes without a node write).
-  const resolvedHeight = useScene((s) => resolveCeilingHeight(node, s.nodes))
+  const resolvedHeight = useSceneNodeSelector((nodes) => resolveCeilingHeight(node, nodes))
   const ceilingY = resolvedHeight - CEILING_DRAW_OFFSET + (liveTransform?.position[1] ?? 0)
   const position: [number, number, number] = [
     liveTransform?.position[0] ?? 0,
@@ -69,32 +76,50 @@ export const CeilingRenderer = ({ node }: { node: CeilingNode }) => {
 
   useEffect(
     () => () => {
+      const mesh = ref.current
+      if (mesh) {
+        const fullGeo = mesh.userData.__ceilingFullGeometry as BufferGeometry | undefined
+        if (fullGeo && fullGeo !== mesh.geometry && !fullGeo.userData?.shared) {
+          fullGeo.dispose()
+        }
+        delete mesh.userData.__ceilingFullGeometry
+        for (const child of [...mesh.children]) {
+          if (child.name === CEILING_REGION_MESH) {
+            const region = child as Mesh
+            if (!region.geometry?.userData?.shared) region.geometry?.dispose()
+            mesh.remove(region)
+          }
+        }
+        if (
+          mesh.geometry &&
+          mesh.geometry !== placeholderGeometry &&
+          !mesh.geometry.userData?.shared
+        ) {
+          mesh.geometry.dispose()
+        }
+      }
       placeholderGeometry.dispose()
-      gridPlaceholderGeometry.dispose()
     },
-    [gridPlaceholderGeometry, placeholderGeometry],
+    [placeholderGeometry],
   )
+
+  // When ceiling tops are turned on, mark dirty so CeilingSystem attaches the
+  // full ceiling geometry and build-up lift onto the newly mounted cap mesh.
+  useLayoutEffect(() => {
+    if (showTop) useScene.getState().markDirty(node.id as AnyNodeId)
+  }, [node.id, showTop])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: dynamic library registration changes finish resolution
   const materials = useMemo(() => {
-    // Textures-off mode takes the themed 'ceiling' role colour — the guaranteed
-    // escape hatch, independent of any slot override. The bottom (seen from
-    // inside the room, looking up) stays opaque so the ceiling reads as a solid
-    // surface; the top keeps the transparent grid material so a top-down camera
-    // can see through the ceiling whenever the `ceiling-grid` overlay is
-    // revealed (placing a ceiling-hosted item, or selecting one of its
-    // children). Without that the top mesh would ship an opaque surface-role
-    // material and a top-down camera would lose everything under the ceiling.
     if (!textures) {
       const ceilingColor = resolveSurfaceColor('ceiling', colorPreset, sceneTheme)
       return {
         topMaterial: getCeilingMaterials(ceilingColor).topMaterial,
         bottomMaterial: createSurfaceRoleMaterial('ceiling', colorPreset, BackSide, sceneTheme),
+        capMaterial: createSurfaceRoleMaterial('ceiling', colorPreset, FrontSide, sceneTheme),
       }
     }
 
-    // The grid remains transparent from above; only the room-facing material
-    // uses the authored finish and the viewer's shading mode.
     const gridColor =
       ceilingColorFromRef(node.slots?.surface, sceneMaterials) ??
       ceilingColorFromRef(node.materialPreset, sceneMaterials) ??
@@ -102,6 +127,7 @@ export const CeilingRenderer = ({ node }: { node: CeilingNode }) => {
     const fallback = getCeilingMaterials(gridColor, shading)
     return {
       topMaterial: fallback.topMaterial,
+      capMaterial: getCeilingCapMaterial(gridColor, shading),
       bottomMaterial:
         resolveCeilingFinish(node.slots?.surface, sceneMaterials, shading) ??
         resolveCeilingFinish(node.materialPreset, sceneMaterials, shading) ??
@@ -135,6 +161,11 @@ export const CeilingRenderer = ({ node }: { node: CeilingNode }) => {
     const mesh = ref.current
     if (!mesh) return
     mesh.userData.ceilingRegionMaterial = regionMaterial
+    mesh.userData.ceilingTopMaterial = materials.topMaterial
+    const activeGrid = mesh.getObjectByName('ceiling-grid') as Mesh | undefined
+    if (activeGrid && !activeGrid.userData.__pascalCeilingGridBaseMaterial) {
+      activeGrid.material = materials.topMaterial
+    }
     let repainted = false
     for (const child of mesh.children)
       if (child.name === CEILING_REGION_MESH) {
@@ -143,9 +174,12 @@ export const CeilingRenderer = ({ node }: { node: CeilingNode }) => {
       }
     // A batched copy keeps the old material until the ceiling is rebuilt.
     if (repainted) useScene.getState().markDirty(node.id as AnyNodeId)
-  }, [node.id, regionMaterial])
+  }, [node.id, regionMaterial, materials.topMaterial])
+
   // An automatic ceiling's regions live on its room: a repaint there rebuilds it.
-  const regionsKey = useScene((s) => JSON.stringify(ceilingPaintRegions(node, s.nodes)))
+  const regionsKey = useSceneNodeSelector((nodes) =>
+    JSON.stringify(ceilingPaintRegions(node, nodes)),
+  )
   const builtRegionsKey = useRef(regionsKey)
   useEffect(() => {
     if (builtRegionsKey.current === regionsKey) return
@@ -156,21 +190,23 @@ export const CeilingRenderer = ({ node }: { node: CeilingNode }) => {
   return (
     <mesh
       castShadow
-      receiveShadow
       geometry={placeholderGeometry}
       material={materials.bottomMaterial}
       position={position}
+      receiveShadow
       ref={ref}
       visible={node.visible !== false}
       {...handlers}
     >
-      <mesh
-        geometry={gridPlaceholderGeometry}
-        material={materials.topMaterial}
-        name="ceiling-grid"
-        scale={0}
-        visible={false}
-      />
+      {showTop && (
+        <mesh
+          geometry={placeholderGeometry}
+          material={materials.capMaterial}
+          name={CEILING_CAP_MESH}
+          raycast={noopRaycast}
+          receiveShadow
+        />
+      )}
       {(node.children ?? []).map((childId) => (
         <NodeRenderer key={childId} nodeId={childId} />
       ))}

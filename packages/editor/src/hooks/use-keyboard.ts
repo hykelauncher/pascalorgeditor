@@ -1,6 +1,7 @@
 import {
   type AnyNode,
   type AnyNodeId,
+  doorPositionForFacing,
   emitter,
   nodeRegistry,
   pauseSpaceDetection,
@@ -8,7 +9,7 @@ import {
   toggleNodeMechanism,
   useScene,
 } from '@pascal-app/core'
-import { cancelPerfAction, markPerfAction, useViewer } from '@pascal-app/viewer'
+import { cancelPerfAction, isTypingTarget, useViewer } from '@pascal-app/viewer'
 import { useEffect } from 'react'
 import {
   cutSelectionToEditorClipboard,
@@ -30,16 +31,19 @@ import { isSceneView } from '../lib/editor-views'
 import { cancelGestures } from '../lib/gesture-lifecycle'
 import { guideEmitter } from '../lib/guide-events'
 import { isHistoryShortcut, runRedo, runUndo, shouldCancelDraftOnHistoryJump } from '../lib/history'
+import { markGestureCancelled, markLevelSwitch } from '../lib/input-marks'
 import { isActive } from '../lib/interaction/scope'
 import { paintRegionModeActive } from '../lib/paint-region-mode'
 import { popRoomSelection } from '../lib/room-selection-commands'
 import { copySelectedNodesToEditorClipboard } from '../lib/scene-clipboard'
+import { cycleSelectionAtPointer, trackSelectionCyclePointer } from '../lib/selection-cycle'
 import { sfxEmitter } from '../lib/sfx-bus'
 import { openSidebarPanel } from '../lib/sidebar-panel'
 import { activeSiteNode, clampBrushRadius } from '../lib/terrain-sculpt'
-import { isTypingTarget } from '../lib/typing-target'
+import { armToolShortcut, toolShortcutForKey } from '../lib/tool-shortcuts'
 import { leaveUnitFocus } from '../lib/units'
-import { selectWallDrawVariant } from '../lib/wall-draw-variant'
+import { subscribeWallKindReset } from '../lib/wall-draw-variant'
+import { isWallNudgeKey, nudgeSelectedWall } from '../lib/wall-nudge'
 import useDeleteConfirmation from '../store/use-delete-confirmation'
 import useEditor, { getActiveContinuationContext, getActiveSnapContext } from '../store/use-editor'
 import useInteractionScope, {
@@ -48,6 +52,14 @@ import useInteractionScope, {
 } from '../store/use-interaction-scope'
 import { groupCurrentSelection, ungroupCurrentSelection } from '../store/use-session-groups'
 import { activeViewLayout } from '../store/view-layout'
+
+const pickKeyFields = (e: KeyboardEvent) => ({
+  code: e.code,
+  shiftKey: e.shiftKey,
+  metaKey: e.metaKey,
+  ctrlKey: e.ctrlKey,
+  altKey: e.altKey,
+})
 
 export function hasSceneKeyboardFocus(): boolean {
   const layout = activeViewLayout(useEditor.getState())
@@ -112,8 +124,10 @@ let _toolCancelConsumed = false
 export const markToolCancelConsumed = () => {
   _toolCancelConsumed = true
   // A consumed cancel means the active gesture reverted — the perf ledger must
-  // not measure the restore as a committed action's settle.
+  // not measure the restore as a committed action's settle, nor telemetry time
+  // its end as an edit.
   cancelPerfAction()
+  markGestureCancelled()
 }
 
 // Escape's fall-through when no tool consumed the cancel: drop back to the
@@ -128,6 +142,7 @@ const exitToSelectAfterUnconsumedCancel = () => {
     popRoomSelection()
   )
     return
+  markGestureCancelled()
   useInteractionScope
     .getState()
     .endIf(
@@ -200,21 +215,20 @@ const cancelInteractionForHistoryShortcut = () => {
   return false
 }
 
-export const runHistoryShortcut = (direction: 'undo' | 'redo') => {
+export const runHistoryShortcut = (direction: 'undo' | 'redo', eventTimeStamp?: number) => {
   if (cancelInteractionForHistoryShortcut()) return false
-  if (direction === 'redo') runRedo()
-  else runUndo()
+  if (direction === 'redo') runRedo(eventTimeStamp)
+  else runUndo(eventTimeStamp)
   return true
 }
 
 /**
- * B: the wall tool on Rectangle — the quickest room — with the Build panel
- * showing, so the lit tile says what is in hand. The panel's tiles still pick
- * another shape for the session. The panel opens before the tool is armed: a
- * host may drop the armed tool when the panel changes.
+ * B: the wall tool on the Rooms shape picked last (Rectangle, Polygon or Walls,
+ * kept with the editor preferences; Rectangle until one is picked), with the
+ * Build panel showing, so the lit tile says what is in hand. The panel opens
+ * before the tool is armed: a host may drop the armed tool when the panel changes.
  */
 export const armWallToolFromShortcut = () => {
-  selectWallDrawVariant('rectangle')
   openSidebarPanel(['build'])
   useEditor.getState().armToolMode({ mode: 'build', tool: 'wall' })
 }
@@ -257,6 +271,8 @@ export const isToolOwnedRotation = () => {
     (editor.tool === 'door' ||
       editor.tool === 'window' ||
       editor.tool === 'roof' ||
+      editor.tool === 'stair' ||
+      editor.tool === 'elevator' ||
       // The item tool is mounted for the build mode, but it only owns R/T
       // when a catalog item is actually selected and a placement draft can
       // exist. Without this check, selecting an existing item in the 2D plan
@@ -312,6 +328,7 @@ export const useKeyboard = ({
     if (disabled) {
       return
     }
+    trackSelectionCyclePointer()
 
     // True while an active placement tool owns R/T. Door/window tools flip the
     // draft, item / lean-to placement rotates its draft, and the roof tool turns
@@ -360,7 +377,7 @@ export const useKeyboard = ({
       ) {
         if (isVersionPreviewMode || useDeleteConfirmation.getState().request) return
         e.preventDefault()
-        runHistoryShortcut(e.shiftKey ? 'redo' : 'undo')
+        runHistoryShortcut(e.shiftKey ? 'redo' : 'undo', e.timeStamp)
         return
       }
 
@@ -467,6 +484,18 @@ export const useKeyboard = ({
         }
       }
 
+      // Drafting tools on Shift with D / W / S / R, where the bare key pans or
+      // rotates (lib/tool-shortcuts). An armed placement keeps Shift+R as its own R.
+      const toolShortcut = isVersionPreviewMode
+        ? null
+        : toolShortcutForKey({ ...pickKeyFields(e), repeat: false })
+      if (toolShortcut && !(toolShortcut === 'roof' && isToolOwnedRotation())) {
+        e.preventDefault()
+        // A held chord repeats: arm once, and never let a repeat fall through to bare R.
+        if (!e.repeat) armToolShortcut(toolShortcut)
+        return
+      }
+
       if (e.key === 'Escape') {
         e.preventDefault()
 
@@ -534,11 +563,11 @@ export const useKeyboard = ({
       } else if (e.key.toLowerCase() === 'z' && e.shiftKey && (e.metaKey || e.ctrlKey)) {
         if (isVersionPreviewMode) return
         e.preventDefault()
-        runHistoryShortcut('redo')
+        runHistoryShortcut('redo', e.timeStamp)
       } else if (e.key.toLowerCase() === 'z' && !e.shiftKey && (e.metaKey || e.ctrlKey)) {
         if (isVersionPreviewMode) return
         e.preventDefault()
-        runHistoryShortcut('undo')
+        runHistoryShortcut('undo', e.timeStamp)
       } else if (e.key === 'ArrowUp' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault()
         const { buildingId, levelId } = useViewer.getState().selection
@@ -554,10 +583,10 @@ export const useKeyboard = ({
             const currentIdx = levelId ? levels.indexOf(levelId as any) : -1
             const nextIdx = currentIdx < levels.length - 1 ? currentIdx + 1 : currentIdx
             if (nextIdx !== -1 && nextIdx !== currentIdx) {
-              markPerfAction('level-switch', levels[nextIdx] as string)
+              markLevelSwitch(levels[nextIdx] as string, e.timeStamp)
               useViewer.getState().setSelection({ levelId: levels[nextIdx] as any })
             } else if (currentIdx === -1) {
-              markPerfAction('level-switch', levels[0] as string)
+              markLevelSwitch(levels[0] as string, e.timeStamp)
               useViewer.getState().setSelection({ levelId: levels[0] as any })
             }
           }
@@ -577,14 +606,39 @@ export const useKeyboard = ({
             const currentIdx = levelId ? levels.indexOf(levelId as any) : -1
             const prevIdx = currentIdx > 0 ? currentIdx - 1 : currentIdx
             if (prevIdx !== -1 && prevIdx !== currentIdx) {
-              markPerfAction('level-switch', levels[prevIdx] as string)
+              markLevelSwitch(levels[prevIdx] as string, e.timeStamp)
               useViewer.getState().setSelection({ levelId: levels[prevIdx] as any })
             } else if (currentIdx === -1) {
-              markPerfAction('level-switch', levels[levels.length - 1] as string)
+              markLevelSwitch(levels[levels.length - 1] as string, e.timeStamp)
               useViewer.getState().setSelection({ levelId: levels[levels.length - 1] as any })
             }
           }
         }
+      } else if (isWallNudgeKey(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        // Bare arrows nudge a selected wall an inch in the floor plan.
+        const editor = useEditor.getState()
+        if (
+          isVersionPreviewMode ||
+          editor.mode !== 'select' ||
+          useInteractionScope.getState().scope.kind !== 'idle' ||
+          editor.isFirstPersonMode
+        ) {
+          return
+        }
+        if (nudgeSelectedWall(e.key)) e.preventDefault()
+      } else if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        // Tab steps the selection to the next object under the pointer in the
+        // floor plan (Shift+Tab back): a wall hidden under another is reachable.
+        const editor = useEditor.getState()
+        if (
+          isVersionPreviewMode ||
+          editor.mode !== 'select' ||
+          useInteractionScope.getState().scope.kind !== 'idle' ||
+          editor.isFirstPersonMode
+        ) {
+          return
+        }
+        if (cycleSelectionAtPointer(e.shiftKey)) e.preventDefault()
       } else if (
         (e.key === 'r' || e.key === 'R') &&
         !e.metaKey &&
@@ -600,7 +654,7 @@ export const useKeyboard = ({
         // open/close toggle lives on E. Windows still use R to toggle
         // their open/closed state.
         //
-        // Skipped while an item, door, window, or roof placement owns rotation.
+        // Skipped while a placement tool (item, door, window, roof, stair…) owns rotation.
         // The user can still have a node selected during placement; without this
         // guard both the draft and the selection would rotate.
         //
@@ -637,6 +691,11 @@ export const useKeyboard = ({
             useScene.getState().updateNode(node.id, {
               side: node.side === 'front' ? 'back' : 'front',
               rotation: [node.rotation[0], node.rotation[1] + Math.PI, node.rotation[2]],
+              position: doorPositionForFacing(node, [
+                node.rotation[0],
+                node.rotation[1] + Math.PI,
+                node.rotation[2],
+              ]),
             })
             if (node.parentId) {
               useScene.getState().dirtyNodes.add(node.parentId as AnyNodeId)
@@ -771,7 +830,7 @@ export const useKeyboard = ({
           }
         }
 
-        if (deleteSelection()) {
+        if (deleteSelection(e.timeStamp)) {
           return
         }
 
@@ -847,7 +906,9 @@ export const useKeyboard = ({
     window.addEventListener('keydown', handleSessionGroupKeyDown, true)
     window.addEventListener('keydown', handleKeyDown)
     window.addEventListener('keyup', handleKeyUp)
+    const unsubscribeWallKind = subscribeWallKindReset()
     return () => {
+      unsubscribeWallKind()
       window.removeEventListener('keydown', handleSessionGroupKeyDown, true)
       window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('keyup', handleKeyUp)

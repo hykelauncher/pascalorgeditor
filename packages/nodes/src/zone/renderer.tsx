@@ -1,10 +1,12 @@
 'use client'
 
 import {
+  FLOOR_SCRIPT_LIFT,
+  floorScriptSurface,
   polygonInteriorPoint,
   useLiveNodeOverrides,
   useRegistry,
-  useScene,
+  useSceneNodeSelector,
   type ZoneFloorScript,
   type ZoneNode,
 } from '@pascal-app/core'
@@ -82,13 +84,15 @@ export const ZoneRenderer = ({ node }: { node: ZoneNode }) => {
   )
 }
 
-/** Over the floor plate's top, so the plate's own finish never shows through the boards. */
-const FLOOR_SCRIPT_LIFT = 0.001
-
-/** The room's floor finish its script built, in the level's frame, just over the plate. */
+/**
+ * The room's floor finish its script built: in the level's plan, its y = 0 on the floor plate's
+ * top. A room with no plate has no floor for it to stand on.
+ */
 function FloorScriptModel({ node, script }: { node: ZoneNode; script: ZoneFloorScript }) {
+  const surface = useSceneNodeSelector((nodes) => floorScriptSurface(nodes, node.id))
+  if (surface === null) return null
   return (
-    <group position-y={FLOOR_SCRIPT_LIFT}>
+    <group position-y={surface + FLOOR_SCRIPT_LIFT}>
       <FinishScriptModel ownerId={node.id} parentId={node.parentId} script={script} />
     </group>
   )
@@ -106,7 +110,7 @@ function ZoneVisuals({ node }: { node: ZoneNode }) {
 
   // The selector returns the unit node itself, so only edits to that unit
   // or its membership re-render this zone.
-  const unit = useScene((s) => owningUnitForZone(node, (id) => s.nodes[id]))
+  const unit = useSceneNodeSelector((nodes) => owningUnitForZone(node, (id) => nodes[id]))
   const tintColor = unit?.color ?? node.color
 
   const floorShape = useMemo(

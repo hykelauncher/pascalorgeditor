@@ -1,4 +1,14 @@
-import type { AnyNode, AnyNodeId, BuildingNode, LevelNode, SlabNode } from '../schema'
+import { isImmutableNodeRecord, queryNodes } from '../runtime/node-queries'
+import { nodeRecordVersion } from '../runtime/record-edits'
+import type {
+  AnyNode,
+  AnyNodeId,
+  BuildingNode,
+  DoorNode,
+  LevelNode,
+  SlabNode,
+  ZoneNode,
+} from '../schema'
 import {
   BELOW_GRADE_TOLERANCE,
   getLevelElevations,
@@ -6,7 +16,11 @@ import {
   levelPlaneWorldY,
 } from '../services/storey'
 import { pointInPolygon } from '../systems/slab/slab-support'
+import { getWallCurveFrameAt, getWallCurveLength } from '../systems/wall/wall-curve'
+import { getWallFaceOffsets } from '../systems/wall/wall-frame'
 import { levelUnderNamedGround } from './ground-level'
+import { getOpeningFloorDatum } from './opening-floor-datum'
+import { area, intersection, union } from './polygon-boolean'
 import { isSiteFlatwork } from './site-flatwork'
 import { heightAt, type TerrainField } from './terrain-field'
 import { terrainFieldOf } from './terrain-source'
@@ -77,7 +91,9 @@ function flatFloorsStanding(
   if (plane === null) return fallback
   const slabs = floorSlabsOf(nodes, level)
   if (slabs.length === 0) return fallback
-  const buried = slabs.filter((slab) => floorBuriedOnFlatSite(plane + slab.elevation)).length
+  const buried = slabs.filter((slab) =>
+    floorBuriedOnFlatSite(plane + slabGradeElevation(nodes, level, slab)),
+  ).length
   if (buried === 0) return 'at-grade'
   return buried === slabs.length ? 'below-grade' : 'partly-below-grade'
 }
@@ -87,16 +103,357 @@ export function floorBuriedOnFlatSite(floorY: number): boolean {
   return SITE_DATUM_Y - floorY > BELOW_GRADE_TOLERANCE
 }
 
-/** The floor slabs of the house on a level: not a basin, not site flatwork, with a plan. */
-function floorSlabsOf(nodes: Record<AnyNodeId, AnyNode>, level: LevelNode): SlabNode[] {
-  const slabs: SlabNode[] = []
-  for (const childId of level.children) {
-    const slab = nodes[childId as AnyNodeId]
-    if (slab?.type !== 'slab' || slab.recessed === true || slab.polygon.length < 3) continue
-    if (isSiteFlatwork(slab)) continue
-    slabs.push(slab)
+type Box2 = { minX: number; maxX: number; minZ: number; maxZ: number }
+
+function ringBbox(polygon: ReadonlyArray<readonly [number, number]>): Box2 {
+  let minX = Infinity
+  let maxX = -Infinity
+  let minZ = Infinity
+  let maxZ = -Infinity
+  for (let i = 0; i < polygon.length; i += 1) {
+    const [x, z] = polygon[i]!
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (z < minZ) minZ = z
+    if (z > maxZ) maxZ = z
   }
-  return slabs
+  return { minX, maxX, minZ, maxZ }
+}
+
+function boxesOverlapPad(a: Box2, b: Box2, pad: number): boolean {
+  return (
+    a.minX <= b.maxX + pad &&
+    b.minX <= a.maxX + pad &&
+    a.minZ <= b.maxZ + pad &&
+    b.minZ <= a.maxZ + pad
+  )
+}
+
+/** Quantisation margin matching polygon-boolean's 1e-4 rounding with headroom. */
+const BBOX_QUANTISE_PAD = 1e-3
+
+const floorSlabsMemo = new WeakMap<object, { version: number; levels: Map<string, SlabNode[]> }>()
+const floorSlabsByLevel = new Map<
+  string,
+  { slabs: SlabNode[]; rooms: ZoneNode[]; floors: SlabNode[] }
+>()
+const slabRoomOverlapCache = new WeakMap<SlabNode, WeakMap<ZoneNode, number>>()
+const SLAB_ROOM_OVERLAP_VALUE_CACHE_LIMIT = 2048
+const slabRoomOverlapValueCache = new Map<string, number>()
+const ringBoxCache = new WeakMap<object, Box2>()
+const ringKeyCache = new WeakMap<object, string>()
+
+function ringKeyOf(ring: ReadonlyArray<readonly [number, number]>, cacheable: boolean): string {
+  if (cacheable && Object.isFrozen(ring)) {
+    const hit = ringKeyCache.get(ring)
+    if (hit !== undefined) return hit
+  }
+  let out = ''
+  for (let i = 0; i < ring.length; i += 1) {
+    const pt = ring[i]!
+    out += `${pt[0]},${pt[1]};`
+  }
+  if (cacheable && Object.isFrozen(ring)) ringKeyCache.set(ring, out)
+  return out
+}
+
+function roomPolygonKey(room: ZoneNode, cacheable: boolean): string {
+  let key = ringKeyOf(room.polygon, cacheable)
+  const holes = room.holes
+  if (holes && holes.length > 0) {
+    for (let i = 0; i < holes.length; i += 1) {
+      key += `|${ringKeyOf(holes[i]!, cacheable)}`
+    }
+  }
+  return key
+}
+
+function getRingBbox(polygon: Array<[number, number]>, cacheable: boolean): Box2 {
+  if (!cacheable) return ringBbox(polygon)
+  let box = ringBoxCache.get(polygon)
+  if (!box) {
+    box = ringBbox(polygon)
+    ringBoxCache.set(polygon, box)
+  }
+  return box
+}
+
+function slabRoomOverlapArea(slab: SlabNode, room: ZoneNode, cacheable: boolean): number {
+  if (cacheable) {
+    let byRoom = slabRoomOverlapCache.get(slab)
+    const hit = byRoom?.get(room)
+    if (hit !== undefined) return hit
+    const valueKey = `${ringKeyOf(slab.polygon, true)}#${roomPolygonKey(room, true)}`
+    const valueHit = slabRoomOverlapValueCache.get(valueKey)
+    if (valueHit !== undefined) {
+      if (!byRoom) {
+        byRoom = new WeakMap()
+        slabRoomOverlapCache.set(slab, byRoom)
+      }
+      byRoom.set(room, valueHit)
+      return valueHit
+    }
+    const value = area(intersection(slab.polygon, { outer: room.polygon, holes: room.holes ?? [] }))
+    slabRoomOverlapValueCache.set(valueKey, value)
+    if (slabRoomOverlapValueCache.size > SLAB_ROOM_OVERLAP_VALUE_CACHE_LIMIT) {
+      const oldest = slabRoomOverlapValueCache.keys().next().value
+      if (oldest !== undefined) slabRoomOverlapValueCache.delete(oldest)
+    }
+    if (!byRoom) {
+      byRoom = new WeakMap()
+      slabRoomOverlapCache.set(slab, byRoom)
+    }
+    byRoom.set(room, value)
+    return value
+  }
+  return area(intersection(slab.polygon, { outer: room.polygon, holes: room.holes ?? [] }))
+}
+
+function sameNodeRefs<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+/**
+ * The floor slabs of the house on a level: not a basin, not site flatwork, with a plan, and on a
+ * level with rooms, under one of them. A slab outside every room (an entry pad, a stoop) is the
+ * site's, as flatwork is, not a floor the ground can bury.
+ */
+function floorSlabsOf(nodes: Record<AnyNodeId, AnyNode>, level: LevelNode): SlabNode[] {
+  const version = nodeRecordVersion(nodes)
+  let entry: { version: number; levels: Map<string, SlabNode[]> } | undefined
+  if (version !== undefined) {
+    entry = floorSlabsMemo.get(nodes)
+    if (!entry || entry.version !== version) {
+      entry = { version, levels: new Map() }
+      floorSlabsMemo.set(nodes, entry)
+    }
+    const hit = entry.levels.get(level.id)
+    if (hit) return hit
+  }
+
+  const slabs: SlabNode[] = []
+  const rooms: ZoneNode[] = []
+  for (const childId of level.children) {
+    const child = nodes[childId as AnyNodeId]
+    if (child?.type === 'zone' && child.spaceRole === 'room' && child.polygon.length >= 3)
+      rooms.push(child)
+    if (child?.type !== 'slab' || child.recessed === true || child.polygon.length < 3) continue
+    if (isSiteFlatwork(child)) continue
+    slabs.push(child)
+  }
+
+  const cacheable = isImmutableNodeRecord(nodes)
+  if (cacheable) {
+    const prev = floorSlabsByLevel.get(level.id)
+    if (prev && sameNodeRefs(prev.slabs, slabs) && sameNodeRefs(prev.rooms, rooms)) {
+      entry?.levels.set(level.id, prev.floors)
+      return prev.floors
+    }
+  }
+
+  let floors: SlabNode[]
+  if (rooms.length === 0) {
+    floors = slabs
+  } else {
+    const roomEntries = rooms.map((room) => ({
+      room,
+      box: getRingBbox(room.polygon, cacheable),
+    }))
+    floors = []
+    for (const slab of slabs) {
+      const slabBox = getRingBbox(slab.polygon, cacheable)
+      let overlapping: ZoneNode[] | null = null
+      let included = false
+      let sumArea = 0
+      for (let i = 0; i < roomEntries.length; i += 1) {
+        const roomEntry = roomEntries[i]!
+        if (!boxesOverlapPad(slabBox, roomEntry.box, BBOX_QUANTISE_PAD)) continue
+        const overlap = slabRoomOverlapArea(slab, roomEntry.room, cacheable)
+        if (overlap > OUTDOOR_SLAB_AREA) {
+          included = true
+          break
+        }
+        if (overlap > 0) {
+          sumArea += overlap
+          if (!overlapping) overlapping = []
+          overlapping.push(roomEntry.room)
+        }
+      }
+      if (!included && overlapping && overlapping.length > 1 && sumArea > OUTDOOR_SLAB_AREA) {
+        const combined = union(
+          overlapping.map((room) => ({ outer: room.polygon, holes: room.holes ?? [] })),
+        )
+        included = area(intersection(slab.polygon, combined)) > OUTDOOR_SLAB_AREA
+      }
+      if (included) floors.push(slab)
+    }
+  }
+
+  if (cacheable) {
+    floorSlabsByLevel.set(level.id, { slabs, rooms, floors })
+    if (floorSlabsByLevel.size > 64) {
+      floorSlabsByLevel.delete(floorSlabsByLevel.keys().next().value!)
+    }
+  }
+  entry?.levels.set(level.id, floors)
+  return floors
+}
+
+/** A slab sharing less than this with the level's rooms (m²) stands outside them. */
+const OUTDOOR_SLAB_AREA = 1e-3
+
+/** How far past a wall's face a door's two sides are looked at. */
+const DOOR_SIDE_REACH = 0.1
+
+const gradeElevationsMemo = new WeakMap<
+  object,
+  { version: number; levels: Map<string, Map<string, number>> }
+>()
+
+/**
+ * The level-local elevation the ground is judged against over a floor slab: its own top, except
+ * for a floor sunk under its level's floor that opens to the outside through a door reaching down
+ * to it (a garage below the house, its door onto the drive). The ground outside that door comes
+ * down to it, so it is no basement: it is judged at its level's floor, and does not leave the
+ * level partly below grade.
+ */
+export function slabGradeElevation(
+  nodes: Record<AnyNodeId, AnyNode>,
+  level: LevelNode,
+  slab: SlabNode,
+): number {
+  const version = nodeRecordVersion(nodes)
+  if (version === undefined) {
+    const walkOuts = sunkenFloorsOpeningOut(nodes, level)
+    return walkOuts.get(slab.id) ?? slab.elevation
+  }
+  let entry = gradeElevationsMemo.get(nodes)
+  if (!entry || entry.version !== version) {
+    entry = { version, levels: new Map() }
+    gradeElevationsMemo.set(nodes, entry)
+  }
+  let walkOuts = entry.levels.get(level.id)
+  if (!walkOuts) {
+    walkOuts = sunkenFloorsOpeningOut(nodes, level)
+    entry.levels.set(level.id, walkOuts)
+  }
+  return walkOuts.get(slab.id) ?? slab.elevation
+}
+
+/**
+ * The world Y of `level`'s lowest floor as the ground judges it ({@link slabGradeElevation}): a
+ * garage sunk under the floor and opening out to the drive leaves it at the level's floor. `null`
+ * for a level with no floor slab, or no plane.
+ */
+export function levelGradeFloorWorldY(
+  nodes: Record<AnyNodeId, AnyNode>,
+  level: LevelNode,
+): number | null {
+  const plane = levelPlaneWorldY(nodes, level.id)
+  const slabs = floorSlabsOf(nodes, level)
+  if (plane === null || slabs.length === 0) return null
+  return plane + Math.min(...slabs.map((slab) => slabGradeElevation(nodes, level, slab)))
+}
+
+/** {@link slabGradeElevation}'s exceptions on `level`: slab id to the level floor it is judged at. */
+function sunkenFloorsOpeningOut(
+  nodes: Record<AnyNodeId, AnyNode>,
+  level: LevelNode,
+): Map<string, number> {
+  const walkOuts = new Map<string, number>()
+  const slabs = floorSlabsOf(nodes, level)
+  if (slabs.length < 2) return walkOuts
+  let floor = -Infinity
+  let minElevation = Infinity
+  for (const slab of slabs) {
+    if (slab.elevation > floor) floor = slab.elevation
+    if (slab.elevation < minElevation) minElevation = slab.elevation
+  }
+  if (!(minElevation < floor)) return walkOuts
+
+  const cacheable = isImmutableNodeRecord(nodes)
+  const slabEntries = slabs.map((slab) => ({
+    slab,
+    box: getRingBbox(slab.polygon, cacheable),
+  }))
+  const floorsAt = (x: number, z: number): SlabNode[] => {
+    const found: SlabNode[] = []
+    for (let i = 0; i < slabEntries.length; i += 1) {
+      const { slab, box } = slabEntries[i]!
+      if (x < box.minX || x > box.maxX || z < box.minZ || z > box.maxZ) continue
+      if (pointInPolygon(x, z, slab.polygon)) found.push(slab)
+    }
+    return found
+  }
+  for (const wallId of level.children) {
+    const wall = nodes[wallId as AnyNodeId]
+    if (wall?.type !== 'wall') continue
+    const children = wall.children
+    if (!children || children.length === 0) continue
+    let length = -1
+    let faces: ReturnType<typeof getWallFaceOffsets> | null = null
+    for (const doorId of children) {
+      const door = nodes[doorId as AnyNodeId]
+      if (door?.type !== 'door') continue
+      const { position, height } = door as DoorNode
+      // A raw legacy door places itself by `offset` until it is loaded.
+      if (!Array.isArray(position)) continue
+      if (length < 0) {
+        length = getWallCurveLength(wall)
+        if (length < 1e-9) break
+        faces = getWallFaceOffsets(wall)
+      }
+      const frame = getWallCurveFrameAt(wall, position[0] / length)
+      const a = floorsAt(
+        frame.point.x + frame.normal.x * (faces!.a + DOOR_SIDE_REACH),
+        frame.point.y + frame.normal.y * (faces!.a + DOOR_SIDE_REACH),
+      )
+      const b = floorsAt(
+        frame.point.x + frame.normal.x * (faces!.b - DOOR_SIDE_REACH),
+        frame.point.y + frame.normal.y * (faces!.b - DOOR_SIDE_REACH),
+      )
+      // A door between a floor and no floor at all opens to the outside.
+      const inside = a.length === 0 ? b : b.length === 0 ? a : []
+      let hasSunken = false
+      for (const slab of inside) {
+        if (slab.elevation < floor) {
+          hasSunken = true
+          break
+        }
+      }
+      if (!hasSunken) continue
+      const bottom = getOpeningFloorDatum(wall, door as DoorNode, nodes) + position[1] - height / 2
+      for (const slab of inside)
+        if (slab.elevation < floor && bottom <= slab.elevation + BELOW_GRADE_TOLERANCE)
+          walkOuts.set(slab.id, floor)
+    }
+  }
+  // The rest of that floor: a garage's floor may be several plates at its height (of its room, or
+  // joining the one the door is on).
+  for (let grown = walkOuts.size > 0; grown; ) {
+    grown = false
+    for (let i = 0; i < slabEntries.length; i += 1) {
+      const { slab, box } = slabEntries[i]!
+      if (walkOuts.has(slab.id)) continue
+      const joined = slabEntries.some(
+        ({ slab: other, box: otherBox }) =>
+          walkOuts.has(other.id) &&
+          Math.abs(other.elevation - slab.elevation) < 1e-3 &&
+          ((slab.zoneIds ?? []).some((id) => other.zoneIds?.includes(id)) ||
+            (boxesOverlapPad(box, otherBox, BBOX_QUANTISE_PAD) &&
+              union([slab.polygon, other.polygon]).length === 1)),
+      )
+      if (joined) {
+        walkOuts.set(slab.id, floor)
+        grown = true
+      }
+    }
+  }
+  return walkOuts
 }
 
 /** The site's terrain field for the site this level stands on, or null on a flat site. */
@@ -108,21 +465,53 @@ export function terrainFieldOverLevel(
   const building = buildingId ? nodes[buildingId as AnyNodeId] : undefined
   const site =
     (building?.parentId ? nodes[building.parentId as AnyNodeId] : undefined) ??
-    Object.values(nodes).find((node) => node.type === 'site')
+    queryNodes(nodes, { type: 'site' })[0]
   return site?.type === 'site' ? terrainFieldOf(site) : null
+}
+
+const slabSamplesCache = new WeakMap<
+  object,
+  { spacing: number; samples: Array<[number, number]> }
+>()
+
+function getSlabSamples(
+  polygon: Array<[number, number]>,
+  spacing: number,
+  cacheable: boolean,
+): Array<[number, number]> {
+  if (cacheable) {
+    const hit = slabSamplesCache.get(polygon)
+    if (hit && hit.spacing === spacing) return hit.samples
+    const samples = slabSamples(polygon, spacing)
+    slabSamplesCache.set(polygon, { spacing, samples })
+    return samples
+  }
+  return slabSamples(polygon, spacing)
 }
 
 /**
  * World XZ samples over the level's floor slabs: each slab's corners plus a grid across it no
  * coarser than the terrain's own spacing, capped so a big plate stays cheap. Slabs are the
- * footprint the grade ring already trusts (`belowGradeFootprints`).
+ * footprint the ground's hole already trusts (`belowGradeFootprints`).
  */
 export function footprintSamples(
   nodes: Record<AnyNodeId, AnyNode>,
   level: LevelNode,
   field: TerrainField,
 ): Array<[number, number]> {
-  return footprintFloorSamples(nodes, level, field).map(([x, z]) => [x, z])
+  const buildingId = getLevelElevations(nodes).get(level.id)?.buildingId
+  const building = buildingId ? nodes[buildingId as AnyNodeId] : undefined
+  const placed = building?.type === 'building' ? (building as BuildingNode) : null
+  const plane = levelPlaneWorldY(nodes, level.id)
+  if (plane === null) return []
+  const cacheable = isImmutableNodeRecord(nodes)
+  const samples: Array<[number, number]> = []
+  for (const slab of floorSlabsOf(nodes, level)) {
+    for (const [x, z] of getSlabSamples(slab.polygon, field.spacing, cacheable)) {
+      samples.push(levelLocalToWorldXZ(placed, x, z))
+    }
+  }
+  return samples
 }
 
 /**
@@ -140,11 +529,13 @@ export function footprintFloorSamples(
   const placed = building?.type === 'building' ? (building as BuildingNode) : null
   const plane = levelPlaneWorldY(nodes, level.id)
   if (plane === null) return []
+  const cacheable = isImmutableNodeRecord(nodes)
   const samples: Array<[number, number, number]> = []
   for (const slab of floorSlabsOf(nodes, level)) {
-    for (const [x, z] of slabSamples(slab.polygon, field.spacing)) {
+    const floorY = plane + slabGradeElevation(nodes, level, slab)
+    for (const [x, z] of getSlabSamples(slab.polygon, field.spacing, cacheable)) {
       const [worldX, worldZ] = levelLocalToWorldXZ(placed, x, z)
-      samples.push([worldX, worldZ, plane + slab.elevation])
+      samples.push([worldX, worldZ, floorY])
     }
   }
   return samples
@@ -152,12 +543,7 @@ export function footprintFloorSamples(
 
 function slabSamples(polygon: Array<[number, number]>, spacing: number): Array<[number, number]> {
   const samples: Array<[number, number]> = [...polygon]
-  const xs = polygon.map(([x]) => x)
-  const zs = polygon.map(([, z]) => z)
-  const minX = Math.min(...xs)
-  const maxX = Math.max(...xs)
-  const minZ = Math.min(...zs)
-  const maxZ = Math.max(...zs)
+  const { minX, maxX, minZ, maxZ } = ringBbox(polygon)
   const stepX = Math.max(spacing, (maxX - minX) / (MAX_SAMPLE_LINES - 1))
   const stepZ = Math.max(spacing, (maxZ - minZ) / (MAX_SAMPLE_LINES - 1))
   for (let x = minX + stepX / 2; x < maxX; x += stepX) {

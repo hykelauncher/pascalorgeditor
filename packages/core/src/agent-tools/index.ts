@@ -13,7 +13,9 @@ import { designBriefTool } from './design-brief'
 import { placeDesignTool, validateDesignTool } from './designs'
 import { addFenceTool } from './fences'
 import { findByTypeTool } from './find-by-type'
+import { setFinishScriptTool } from './finish-script'
 import { furnishRoomTool } from './furnish-room'
+import { addHedgeTool } from './hedge'
 import {
   addLevelTool,
   duplicateLevelTool,
@@ -24,19 +26,25 @@ import {
   setGroundLevelTool,
 } from './levels'
 import { mergeWindowsTool } from './merge-windows'
+import { duplicateNodeTool, moveNodeTool } from './move-duplicate'
 import { deleteNodeTool, getNodeTool } from './nodes'
 import { paintTool } from './paint'
 import { placeInRoomTool } from './place-in-room'
 import { placeItemsTool } from './place-items'
+import { addPlantingTool } from './planting'
+import { addRockTool } from './rock'
 import { createRoofTool, moveRoofsToRoofLevelTool } from './roofs'
 import { ROOM_TOOL_CONTRACTS } from './room-structure'
 import { searchMaterialsTool } from './search-materials'
 import { getSiteTool, placeBuildingTool } from './site'
+import { addSiteSurfaceTool, addStepsTool } from './site-works'
 import { createStairTool, fitStairTool, measureStairTool } from './stairs'
+import { addTreeTool } from './tree'
+import { UNIT_TOOL_CONTRACTS } from './units'
 import { verifySceneTool } from './verify-scene'
 import { viewSceneTool } from './view-scene'
 import { addDoorTool, addWindowTool } from './wall-openings'
-import { addWallTool } from './walls'
+import { addWallTool, setWallTypeTool } from './walls'
 
 export * from './achieved'
 export * from './add-object'
@@ -50,25 +58,33 @@ export * from './corner-window'
 export * from './create-room'
 export * from './fences'
 export * from './find-by-type'
+export * from './finish-script'
 export * from './furnish-room'
+export * from './hedge'
 export * from './hosted-services'
 export * from './levels'
 export * from './measurement'
 export * from './merge-windows'
+export * from './move-duplicate'
 export { NodeId } from './node-id'
 export * from './nodes'
 export * from './notation-inventory'
 export * from './paint'
 export * from './place-items'
+export * from './planting'
 export * from './project-files'
 export * from './refusal'
 export * from './retired'
+export * from './rock'
 export * from './roofs'
 export * from './room-structure'
 export * from './search-materials'
 export * from './site'
+export * from './site-works'
 export { CATALOG_SOURCE, OTHER_SOURCES, OUTSIDE_SOURCES } from './sources'
 export * from './stairs'
+export * from './tree'
+export * from './units'
 export * from './verify-scene'
 export * from './view-scene'
 export * from './wall-openings'
@@ -99,7 +115,14 @@ export const AGENT_TOOL_CONTRACTS = [
   placeDesignTool,
   validateDesignTool,
   addWallTool,
+  setWallTypeTool,
   addFenceTool,
+  addHedgeTool,
+  addPlantingTool,
+  addTreeTool,
+  addRockTool,
+  addSiteSurfaceTool,
+  addStepsTool,
   addCornerWindowTool,
   mergeWindowsTool,
   addLevelTool,
@@ -109,8 +132,11 @@ export const AGENT_TOOL_CONTRACTS = [
   createRoofTool,
   moveRoofsToRoofLevelTool,
   deleteNodeTool,
+  moveNodeTool,
+  duplicateNodeTool,
   addObjectTool,
   authorSceneTool,
+  setFinishScriptTool,
   getSourceTool,
   findByTypeTool,
   editCollectionTool,
@@ -126,6 +152,7 @@ export const AGENT_TOOL_CONTRACTS = [
   getSiteTool,
   placeBuildingTool,
   ...ROOM_TOOL_CONTRACTS,
+  ...UNIT_TOOL_CONTRACTS,
   runBatchTool,
 ] as const satisfies readonly AgentToolContract[]
 
